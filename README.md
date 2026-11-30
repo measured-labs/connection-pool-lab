@@ -114,5 +114,6 @@
 
 ## 진행 방식
 
+- 개념 정리와 구현 순서는 [docs/concepts-and-build-plan.md](docs/concepts-and-build-plan.md)에 있다. 구현은 그 문서의 단계를 따라간다.
 - 결정은 `docs/adr/`에 ADR로 남긴다.
 - 작업 기록(요구사항 명세, 작업 로그)은 `docs/plans/<날짜>/<작업명>/`에 둔다.
