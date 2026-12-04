@@ -7,9 +7,15 @@ import java.nio.file.Path
 import kotlin.system.exitProcess
 
 // 분석기: analyzer --run <실행 폴더> [--expect <기대 파일>]
-// 종료 코드: 0 일치 · 1 입력 오류(출력 파일을 쓰지 않고, 있던 것은 지운다) · 2 기대와 다름. 규칙: docs/measurement.md 3~5절.
+// 종료 코드: 0 일치 · 1 입력 오류 또는 분석기 자신의 오류(출력 파일을 쓰지 않고, 있던 것은 지운다) · 2 기대와 다름. 규칙: docs/measurement.md 3~5절.
 
 data class Range(val min: Double?, val max: Double?)
+
+/** 인자에서 `--run` 바로 뒤의 값마다 그 폴더 — 인자 오류여도 있던 보고를 지울 곳(docs/measurement.md 3절). */
+private fun runDirsIn(args: Array<String>): List<Path> =
+    args.indices.filter { args[it] == "--run" && it + 1 < args.size }.mapNotNull { runCatching { Path.of(args[it + 1]) }.getOrNull() }
+
+private fun path(value: String): Path = try { Path.of(value) } catch (e: java.nio.file.InvalidPathException) { throw InputError("경로가 아니다: $value") }
 
 private fun parseArgs(args: Array<String>): Pair<Path, Path?> {
     var run: Path? = null
@@ -19,8 +25,8 @@ private fun parseArgs(args: Array<String>): Pair<Path, Path?> {
         val name = args[i]
         val value = args.getOrNull(i + 1) ?: throw InputError("$name 뒤에 값이 없다")
         when (name) {
-            "--run" -> { if (run != null) throw InputError("--run 이 두 번 나온다"); run = Path.of(value) }
-            "--expect" -> { if (expect != null) throw InputError("--expect 가 두 번 나온다"); expect = Path.of(value) }
+            "--run" -> { if (run != null) throw InputError("--run 이 두 번 나온다"); run = path(value) }
+            "--expect" -> { if (expect != null) throw InputError("--expect 가 두 번 나온다"); expect = path(value) }
             else -> throw InputError("모르는 인자 '$name' (쓰는 법: --run <실행 폴더> [--expect <기대 파일>])")
         }
         i += 2
@@ -30,7 +36,8 @@ private fun parseArgs(args: Array<String>): Pair<Path, Path?> {
 
 fun readExpect(file: Path, known: Set<String>): Map<String, Range> {
     if (!Files.isRegularFile(file)) throw InputError("기대 파일 $file 이 없다")
-    val root = try { mapper.readTree(Files.readString(file)) } catch (e: Exception) { throw InputError("기대 파일: JSON이 아니다") }
+    val text = readUtf8(file, "기대 파일")
+    val root = try { mapper.readTree(text) } catch (e: Exception) { throw InputError("기대 파일: JSON이 아니다") }
     if (!root.isObject || root.size() == 0) throw InputError("기대 파일: 비지 않은 JSON 객체여야 한다")
     val out = linkedMapOf<String, Range>()
     for ((name, v) in root.properties()) {
@@ -48,6 +55,9 @@ fun readExpect(file: Path, known: Set<String>): Map<String, Range> {
 
 fun format(v: Double?): String = v?.let { BigDecimal.valueOf(it).setScale(3, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString() } ?: "null"
 
+/** 기대의 경계는 반올림하지 않고 적힌 수 그대로(끝의 0과 소수점만 지운다) — 경계 0.9915가 0.992로 보이지 않게. */
+private fun bound(v: Double?): String = v?.let { BigDecimal.valueOf(it).stripTrailingZeros().toPlainString() } ?: "null"
+
 private fun judge(metrics: Map<String, Double?>, expect: Map<String, Range>): List<String> {
     val diffs = ArrayList<String>()
     for (name in ALWAYS_ZERO) {
@@ -57,18 +67,21 @@ private fun judge(metrics: Map<String, Double?>, expect: Map<String, Range>): Li
     for ((name, r) in expect) {
         val v = metrics[name]
         when {
-            v == null -> diffs += "$name: 값 없음 — 기대 [${format(r.min)}, ${format(r.max)}]"
-            (r.min != null && v < r.min) || (r.max != null && v > r.max) -> diffs += "$name: ${format(v)} — 기대 [${format(r.min)}, ${format(r.max)}] 밖"
+            v == null -> diffs += "$name: 값 없음 — 기대 [${bound(r.min)}, ${bound(r.max)}]"
+            (r.min != null && v < r.min) || (r.max != null && v > r.max) -> diffs += "$name: ${format(v)} — 기대 [${bound(r.min)}, ${bound(r.max)}] 밖"
         }
     }
     return diffs
 }
 
 fun main(args: Array<String>) {
-    var runDir: Path? = null
+    fun fail(line: String): Nothing {
+        runDirsIn(args).forEach { dir -> listOf("report.json", "metrics.tsv").forEach { runCatching { Files.deleteIfExists(dir.resolve(it)) } } }
+        System.err.println(line)
+        exitProcess(1)
+    }
     try {
         val (run, expectFile) = parseArgs(args)
-        runDir = run
         val report = computeMetrics(readRun(run))
         val expect = expectFile?.let { readExpect(it, report.metrics.keys) } ?: emptyMap()
         val diffs = judge(report.metrics, expect)
@@ -82,7 +95,9 @@ fun main(args: Array<String>) {
         Files.writeString(run.resolve("report.json"), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(json) + "\n")
         Files.writeString(run.resolve("metrics.tsv"), report.metrics.entries.sortedBy { it.key }.joinToString("") { "${it.key}\t${format(it.value)}\n" })
         for ((k, v) in report.metrics) println("$k\t${format(v)}")
-        report.slowWaitMatches.forEach { println("slowWaitMatch\t${it.requestId}\twait=${format(it.waitMs)}ms\treleasedBy=${it.releasedByRequestId}\tquery=${format(it.releasedByQueryMs)}ms\tgap=${format(it.gapMs)}ms") }
+        report.slowWaitMatches.forEach {
+            println("slowWaitMatch\t${it.requestId}\twait=${format(it.waitMs)}ms\treleasedBy=${it.releasedByRequestId}\tquery=${format(it.releasedByQueryMs)}ms\tgap=${format(it.gapMs)}ms\tdurationDiff=${format(it.durationDiffMs)}ms")
+        }
         if (diffs.isEmpty()) {
             println("판정: 일치" + (expectFile?.let { " (기대 파일 ${it.fileName})" } ?: " (기대 파일 없음 — 늘 0인 지표만 견줌)"))
             exitProcess(0)
@@ -91,8 +106,8 @@ fun main(args: Array<String>) {
         diffs.forEach { println("  - $it") }
         exitProcess(2)
     } catch (e: InputError) {
-        runDir?.let { dir -> listOf("report.json", "metrics.tsv").forEach { Files.deleteIfExists(dir.resolve(it)) } }
-        System.err.println("입력 오류: ${e.message}")
-        exitProcess(1)
+        fail("입력 오류: ${e.message}")
+    } catch (e: Exception) {
+        fail("분석기 오류: ${e.javaClass.name}: ${e.message}")
     }
 }

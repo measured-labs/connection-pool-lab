@@ -3,6 +3,7 @@ package lab.pool.analyzer
 import tools.jackson.core.JacksonException
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -27,6 +28,8 @@ data class Timing(
     val queryEndUs: Long?,
     val endUs: Long,
     val result: String,
+    val errorClass: String?,
+    val sqlState: String?,
 ) {
     val waitMs: Double get() = (acquireEndUs - acquireStartUs) / 1000.0
     val queryMs: Double? get() = if (queryStartUs != null && queryEndUs != null) (queryEndUs - queryStartUs) / 1000.0 else null
@@ -50,9 +53,16 @@ val mapper: JsonMapper = JsonMapper.builder().build()
 private fun readText(dir: Path, name: String): String {
     val f = dir.resolve(name)
     if (!Files.isRegularFile(f)) throw InputError("$name 이 없다")
-    val text = Files.readString(f)
+    val text = readUtf8(f, name)
     if (text.isBlank()) throw InputError("$name 이 비었다")
     return text
+}
+
+/** 파일을 UTF-8로 읽는다. 읽지 못하면(권한, UTF-8이 아닌 바이트 등) 입력 오류. */
+fun readUtf8(f: Path, where: String): String = try {
+    Files.readString(f)
+} catch (e: IOException) {
+    throw InputError("$where 를 읽지 못했다(${e.javaClass.simpleName}: ${e.message})")
 }
 
 private fun parse(text: String, where: String): JsonNode = try {
@@ -65,6 +75,13 @@ private fun JsonNode.str(field: String, where: String): String {
     val n = get(field)
     if (n == null || !n.isString || n.asString().isBlank()) throw InputError("$where: $field 는 비지 않은 문자열이어야 한다")
     return n.asString()
+}
+
+/** 칸이 없거나 null이면 null, 있으면 비지 않은 문자열이어야 한다. */
+private fun JsonNode.strOrNull(field: String, where: String): String? {
+    val n = get(field)
+    if (n == null || n.isNull) return null
+    return str(field, where)
 }
 
 private fun JsonNode.long(field: String, where: String, min: Long = 0): Long {
@@ -131,7 +148,14 @@ fun readTimings(dir: Path): List<Timing> {
             queryEndUs = n.longOrNull("queryEndUs", where),
             endUs = n.long("endUs", where),
             result = n.str("result", where).also { if (it !in RESULTS) throw InputError("$where: result '$it' 는 $RESULTS 가운데 하나여야 한다") },
+            errorClass = n.strOrNull("errorClass", where),
+            sqlState = n.strOrNull("sqlState", where),
         )
+        if (t.result == "ok") {
+            if (t.errorClass != null || t.sqlState != null) throw InputError("$where: result 가 ok 인데 errorClass·sqlState 가 null 이 아니다")
+        } else if (t.errorClass == null) {
+            throw InputError("$where: result 가 ${t.result} 인데 errorClass 가 없다")
+        }
         if (t.result in NO_CONNECTION_RESULTS) {
             if (t.queryStartUs != null || t.queryEndUs != null) throw InputError("$where: result 가 ${t.result} 인데 queryStartUs·queryEndUs 가 null 이 아니다")
         } else if (t.queryStartUs == null || t.queryEndUs == null) {
@@ -195,10 +219,14 @@ fun readRun(dir: Path): RunInputs {
     val answers = readAnswers(dir)
     val timings = readTimings(dir)
     val (interval, samples) = readSamples(dir)
-    // 표본이 부하 구간을 덮어야 한다: 첫 표본 ≤ 첫 요청을 보낸 때, 마지막 표본 ≥ 마지막 응답을 받은 때
+    // 풀 표본이 부하 구간을 덮어야 한다: 첫 표본 ≤ 첫 요청을 보낸 때, 마지막 표본 ≥ 마지막 응답을 받은 때
     val firstSent = answers.minOf { it.sentAtMs }
     val lastDone = answers.maxOf { it.sentAtMs + it.elapsedMs }
     if (samples.first().atMs > firstSent) throw InputError("samples.json: 첫 표본(${samples.first().atMs})이 첫 요청을 보낸 때($firstSent)보다 늦다")
     if (samples.last().atMs < lastDone) throw InputError("samples.json: 마지막 표본(${samples.last().atMs})이 마지막 응답을 받은 때($lastDone)보다 이르다")
-    return RunInputs(answers, timings, interval, samples, readDbActivity(dir), readPoolSize(dir))
+    val dbSamples = readDbActivity(dir)
+    // DB 표본도 같은 규칙으로 부하 구간을 덮어야 한다
+    if (dbSamples.first().atMs > firstSent) throw InputError("db-activity.csv: 첫 표본(${dbSamples.first().atMs})이 첫 요청을 보낸 때($firstSent)보다 늦다")
+    if (dbSamples.last().atMs < lastDone) throw InputError("db-activity.csv: 마지막 표본(${dbSamples.last().atMs})이 마지막 응답을 받은 때($lastDone)보다 이르다")
+    return RunInputs(answers, timings, interval, samples, dbSamples, readPoolSize(dir))
 }

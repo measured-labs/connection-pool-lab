@@ -25,14 +25,21 @@ private fun MutableMap<String, Double?>.distribution(prefix: String, values: Lis
     if (withSum) put("$prefix.sum", if (values.isEmpty()) null else values.sum())
 }
 
-/** 연결을 기다린 느린 조회 하나와, 그 연결을 내준 것으로 맞춘 느린 조회. */
+/**
+ * 연결을 기다린 느린 조회 하나와, 그 연결을 내준 것으로 맞춘 느린 조회. [gapMs] = 두 **시각**(받은 때, 내준 쿼리가 끝난 때)의 차,
+ * [durationDiffMs] = 두 **시간**(기다린 시간, 내준 쿼리의 시간)의 차.
+ */
 data class SlowWaitMatch(
     val requestId: String,
     val waitMs: Double,
     val releasedByRequestId: String,
     val releasedByQueryMs: Double,
     val gapMs: Double,
+    val durationDiffMs: Double,
 )
+
+/** 이웃한 두 시각의 차 가운데 가장 큰 것. 시각이 둘보다 적으면 null. */
+private fun maxGap(times: List<Long>): Double? = times.zipWithNext { a, b -> (b - a).toDouble() }.maxOrNull()
 
 class Report(val metrics: Map<String, Double?>, val slowWaitMatches: List<SlowWaitMatch>)
 
@@ -72,20 +79,30 @@ fun computeMetrics(run: RunInputs): Report {
     m["pool.totalMax"] = run.samples.maxOf { it.total }.toDouble()
     m["pool.idleMin"] = run.samples.minOf { it.idle }.toDouble()
     m["pool.awaitingSeconds"] = run.samples.zipWithNext().filter { (a, _) -> a.awaiting > 0 }.sumOf { (a, b) -> (b.atMs - a.atMs).toDouble() } / 1000.0
+    m["pool.sampleGapMaxMs"] = maxGap(run.samples.map { it.atMs })
     m["db.activeMax"] = run.dbSamples.maxOf { it.active }.toDouble()
     m["db.totalMax"] = run.dbSamples.maxOf { it.total }.toDouble()
+    m["db.sampleGapMaxMs"] = maxGap(run.dbSamples.map { it.atMs })
 
-    // 4. 느린 조회: 연결을 기다린 것과, 그 대기가 앞선 느린 쿼리의 끝과 맞는지
+    // 4. 느린 조회: 함께 나갔는지(보낸 때·연결을 달라고 한 때의 퍼짐), 연결을 기다린 것과 그 대기가 앞선 느린 쿼리와 맞는지
     val slowOk = run.timings.filter { it.endpoint == "slow" && it.result == "ok" }
     val slowAll = run.timings.filter { it.endpoint == "slow" }
+    val slowSent = run.answers.filter { it.endpoint == "slow" }.map { it.sentAtMs }
+    m["slow.sentSpreadMs"] = if (slowSent.isEmpty()) null else (slowSent.max() - slowSent.min()).toDouble()
+    m["slow.acquireStartSpreadMs"] = if (slowAll.isEmpty()) null else (slowAll.maxOf { it.acquireStartUs } - slowAll.minOf { it.acquireStartUs }) / 1000.0
     m["slow.waitedOver100msCount"] = slowAll.count { it.waitMs >= WAITED_THRESHOLD_MS }.toDouble()
     val waited = slowOk.filter { it.waitMs >= WAITED_THRESHOLD_MS }.sortedWith(compareBy({ it.acquireEndUs }, { it.requestId }))
     val releases = slowOk.sortedWith(compareBy({ it.queryEndUs!! }, { it.requestId }))
     val matches = waited.mapIndexed { i, w ->
         val r = releases[i] // i < waited.size ≤ releases.size
-        SlowWaitMatch(w.requestId, w.waitMs, r.requestId, r.queryMs!!, abs(w.acquireEndUs - r.queryEndUs!!) / 1000.0)
+        SlowWaitMatch(
+            w.requestId, w.waitMs, r.requestId, r.queryMs!!,
+            gapMs = abs(w.acquireEndUs - r.queryEndUs!!) / 1000.0,
+            durationDiffMs = abs((w.acquireEndUs - w.acquireStartUs) - (r.queryEndUs - r.queryStartUs!!)) / 1000.0,
+        )
     }
     m["slow.waitMatchMaxGapMs"] = matches.maxOfOrNull { it.gapMs }
+    m["slow.waitMatchMaxDurationDiffMs"] = matches.maxOfOrNull { it.durationDiffMs }
 
     // 5. 빠른 조회를 연결을 달라고 한 때로 가른다: 느린 조회가 풀을 다 쥔 때(saturated), 느린 구간 밖(outside), 그 사이(partial)
     val spanStart = slowAll.minOfOrNull { it.acquireStartUs }
