@@ -1,4 +1,11 @@
-.idea/
-.claude/
-build/
+# Gradle·IDE
 .gradle/
+build/
+.kotlin/
+.idea/
+*.iml
+.claude/
+
+# 실행 기록은 기본으로 넣지 않는다. 결과의 근거가 되는 실행만 묶음(runs/<묶음>.tar.gz)으로 넣는다 — docs/measurement.md 6절.
+/runs/*
+!/runs/*.tar.gz

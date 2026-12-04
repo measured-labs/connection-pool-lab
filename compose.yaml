@@ -1,0 +1,80 @@
+# 이 프로젝트의 자원만 만든다: 컨테이너·네트워크·볼륨 이름이 모두 connection-pool-lab- 로 시작한다.
+# 짓기: scripts/build.sh · 띄우기: scripts/up.sh · 내리기: scripts/down.sh (이 파일을 docker compose로 직접 부르지 않는다)
+# 측정 조건(같게 둘 것): 자원 제한, JVM 옵션, PostgreSQL 설정. 실행 기록에 남는 것은 docs/measurement.md 6절.
+name: connection-pool-lab
+
+services:
+  postgres:
+    image: postgres:18.7
+    restart: "no" # 죽으면 죽은 채로 둔다 — 되살아나 측정이 조용히 이어지지 않게
+    mem_limit: 1g
+    cpus: 2
+    # 숨은 기본값을 모두 명시한다(값과 까닭: docs/dependencies.md 4절, ADR-000). 떠 있는 값은 실행마다 pg_settings로 남는다.
+    # max_parallel_workers_per_gather=0: 느린 조회 하나 = 백엔드 하나 = CPU 하나. 기본 2면 느린 조회가 병렬 워커 둘을 더 띄워
+    #   연결 수에 보이지 않는 CPU를 쓴다(이 실험은 "연결 수"와 "DB의 일"을 같은 단위로 견준다).
+    # jit=off: 큰 훑기에서 JIT 컴파일 시간이 실행마다 섞이지 않게(잰 차이: ADR-000 3절).
+    command: >-
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c compute_query_id=auto
+      -c max_connections=100
+      -c superuser_reserved_connections=3
+      -c reserved_connections=0
+      -c statement_timeout=0
+      -c lock_timeout=0
+      -c idle_in_transaction_session_timeout=0
+      -c transaction_timeout=0
+      -c idle_session_timeout=0
+      -c shared_buffers=128MB
+      -c work_mem=4MB
+      -c max_parallel_workers_per_gather=0
+      -c max_parallel_workers=8
+      -c max_worker_processes=8
+      -c jit=off
+      -c io_method=worker
+      -c io_workers=3
+      -c track_io_timing=on
+    environment:
+      POSTGRES_USER: lab # 로컬 실험용 계정(비밀 값 아님)
+      POSTGRES_PASSWORD: lab
+      POSTGRES_DB: lab
+    volumes:
+      - ./infra/postgres:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql # 18부터 PGDATA=/var/lib/postgresql/18/docker — 볼륨은 그 위에
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U lab -d lab"] # TCP로 — 초기화 중의 임시 서버(소켓만)를 준비됨으로 보지 않게
+      interval: 2s
+      retries: 30
+
+  app:
+    build: { context: ., target: app }
+    restart: "no"
+    mem_limit: 768m
+    cpus: 2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/lab
+      DB_USER: lab
+      DB_PASSWORD: lab
+      # 조건(scripts/run.sh가 /settings의 떠 있는 값과 견준다). 주지 않으면 베이스라인 값.
+      POOL_SIZE: ${POOL_SIZE:-10}
+      POOL_CONNECTION_TIMEOUT_MS: ${POOL_CONNECTION_TIMEOUT_MS:-30000}
+      VIRTUAL_THREADS: ${VIRTUAL_THREADS:-false}
+      SAMPLE_INTERVAL_MS: ${SAMPLE_INTERVAL_MS:-50}
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
+    ports:
+      - "8091:8080"
+
+  # 분석기: 서비스와 함께 뜨지 않는다. scripts/run.sh가 `docker compose run --rm analyzer ...`로 부른다.
+  analyzer:
+    build: { context: ., target: analyzer }
+    profiles: [tools]
+    mem_limit: 1g
+    cpus: 2
+    volumes:
+      - ./runs:/runs
+
+volumes:
+  pgdata:
