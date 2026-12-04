@@ -11,9 +11,13 @@ import kotlin.system.exitProcess
 
 data class Range(val min: Double?, val max: Double?)
 
-/** 인자에서 `--run` 바로 뒤의 값마다 그 폴더 — 인자 오류여도 있던 보고를 지울 곳(docs/measurement.md 3절). */
+/**
+ * 인자에서 `--run` 바로 뒤의 값마다 그 폴더 — 인자 오류여도 있던 보고를 지울 곳(docs/measurement.md 3절).
+ * `--`로 시작하는 값은 폴더가 아니라 빠진 값(다음 인자의 이름)이라 뺀다.
+ */
 private fun runDirsIn(args: Array<String>): List<Path> =
-    args.indices.filter { args[it] == "--run" && it + 1 < args.size }.mapNotNull { runCatching { Path.of(args[it + 1]) }.getOrNull() }
+    args.indices.filter { args[it] == "--run" && it + 1 < args.size && !args[it + 1].startsWith("--") }
+        .mapNotNull { runCatching { Path.of(args[it + 1]) }.getOrNull() }
 
 private fun path(value: String): Path = try { Path.of(value) } catch (e: java.nio.file.InvalidPathException) { throw InputError("경로가 아니다: $value") }
 
