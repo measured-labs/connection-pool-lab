@@ -11,13 +11,21 @@ import org.springframework.core.env.Environment
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RestController
+import java.lang.management.ManagementFactory
 import java.sql.DriverManager
 import org.apache.tomcat.util.threads.ThreadPoolExecutor as TomcatThreadPoolExecutor
 
 /**
- * 측정을 흐리는 설정의 떠 있는 값 — 설정 문자열이 아니라 떠 있는 객체에서 읽는다(HikariDataSource, 빌린 연결, JdbcTemplate,
- * Tomcat의 프로토콜 핸들러). 실행 스크립트가 실행마다 받아 `settings.json`으로 남기고 조건과 견준다. 읽지 못한 값은 "읽지 못함: <까닭>".
- * PostgreSQL 서버의 값은 여기서 읽지 않는다 — 실행 스크립트가 pg_settings를 그대로 남긴다.
+ * 측정을 흐리는 설정의 떠 있는 값 — 되도록 떠 있는 객체에서 읽는다(HikariDataSource, 빌린 연결, JdbcTemplate,
+ * Tomcat의 프로토콜 핸들러, JVM의 GC·메모리 MXBean). 실행 스크립트가 실행마다 받아 `settings.json`으로 남기고 조건과 견준다.
+ * 읽지 못한 값은 "읽지 못함: <까닭>". PostgreSQL 서버의 값은 여기서 읽지 않는다 — 실행 스크립트가 pg_settings를 그대로 남긴다.
+ *
+ * 떠 있는 객체가 아니라 설정 문자열이나 JVM 전역 값에서 읽는 칸(떠 있는 쪽에서 읽을 API가 없거나, 떠 있는 값을 따로 낸다):
+ * - `hikari.dataSourceProperties`: Hikari가 드라이버에 넘긴 속성(설정 문자열). 연결에서 읽을 수 있는 것은 `pgjdbc`에 따로 낸다.
+ * - `hikari.systemProperties`: JVM 시스템 속성(주지 않았으면 Hikari 기본값이 쓰인다는 표시).
+ * - `threads.virtualThreadsProperty`: 설정 문자열. 떠 있는 값은 `tomcat.executorVirtualThreads`와 `threads.requestThreadVirtual`.
+ * - `pgjdbc.driverManagerLoginTimeoutSeconds`·`pgjdbc.dataSourceLoginTimeoutSeconds`: 둘 다 JVM 전역 `DriverManager`의 값(연결 하나의
+ *   값이 아니다 — Hikari의 `DriverDataSource`가 로그인 타임아웃을 `DriverManager`에 쓰고 읽는다. Hikari가 connectionTimeout에서 계산해 덮어쓴 전역).
  */
 @RestController
 class SettingsController(
@@ -42,6 +50,7 @@ class SettingsController(
         },
         "tomcat" to read { tomcat() },
         "threads" to linkedMapOf(
+            // 설정 문자열 — 떠 있는 값은 tomcat.executorVirtualThreads와 아래 requestThreadVirtual
             "virtualThreadsProperty" to environment.getProperty("spring.threads.virtual.enabled"),
             // 이 요청(/settings)을 처리하는 스레드 — 업무 요청과 같은 Tomcat 실행기에서 온다
             "requestThreadVirtual" to Thread.currentThread().isVirtual,
@@ -50,7 +59,9 @@ class SettingsController(
         "runtime" to linkedMapOf(
             "javaVersion" to System.getProperty("java.version"),
             "availableProcessors" to Runtime.getRuntime().availableProcessors(),
-            "maxMemoryBytes" to Runtime.getRuntime().maxMemory(),
+            "maxMemoryBytes" to Runtime.getRuntime().maxMemory(), // 힙 상한
+            // 떠 있는 GC(GarbageCollectorMXBean의 이름 — G1이면 "G1 Young Generation" 등, Serial이면 "Copy"·"MarkSweepCompact")
+            "garbageCollectors" to ManagementFactory.getGarbageCollectorMXBeans().map { it.name },
         ),
     )
 
@@ -65,8 +76,10 @@ class SettingsController(
         "validationTimeoutMs" to dataSource.validationTimeout,
         "leakDetectionThresholdMs" to dataSource.leakDetectionThreshold,
         "autoCommit" to dataSource.isAutoCommit,
+        // 설정 문자열(드라이버에 넘긴 속성) — 떠 있는 값이 아니다(클래스 주석)
         "dataSourceProperties" to dataSource.dataSourceProperties.entries.associate { it.key.toString() to it.value.toString() }.toSortedMap(),
         // 문서 표에 없는 숨은 동작의 시스템 속성(주지 않았으면 Hikari 기본값 — docs/dependencies.md 2절)
+        // JVM 시스템 속성 — 떠 있는 값이 아니다(클래스 주석)
         "systemProperties" to HIKARI_SYSTEM_PROPERTIES.associateWith { System.getProperty(it) ?: "설정 안 됨(Hikari 기본값)" },
         "pool" to dataSource.hikariPoolMXBean?.let {
             linkedMapOf("total" to it.totalConnections, "active" to it.activeConnections, "idle" to it.idleConnections, "awaiting" to it.threadsAwaitingConnection)
@@ -85,8 +98,9 @@ class SettingsController(
             "autosave" to pg.autosave.toString(),
             "autoCommit" to con.autoCommit,
             "transactionIsolation" to con.transactionIsolation,
-            // Hikari가 connectionTimeout에서 계산해 드라이버의 로그인 타임아웃을 덮어쓴다(docs/dependencies.md 2절)
+            // JVM 전역 DriverManager의 값 — 이 연결의 값이 아니다. Hikari가 connectionTimeout에서 계산해 덮어쓴다(docs/dependencies.md 3절)
             "driverManagerLoginTimeoutSeconds" to DriverManager.getLoginTimeout(),
+            // 이것도 DriverManager의 전역 값을 돌려준다(HikariDataSource → DriverDataSource.getLoginTimeout)
             "dataSourceLoginTimeoutSeconds" to read { dataSource.loginTimeout },
         )
     }

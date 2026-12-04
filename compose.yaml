@@ -1,6 +1,7 @@
 # 이 프로젝트의 자원만 만든다: 컨테이너·네트워크·볼륨 이름이 모두 connection-pool-lab- 로 시작한다.
 # 짓기: scripts/build.sh · 띄우기: scripts/up.sh · 내리기: scripts/down.sh (이 파일을 docker compose로 직접 부르지 않는다)
-# 측정 조건(같게 둘 것): 자원 제한, JVM 옵션, PostgreSQL 설정. 실행 기록에 남는 것은 docs/measurement.md 6절.
+# 측정 조건(같게 둘 것): 자원 제한, JVM 옵션, PostgreSQL 설정. 이 파일이 그 값의 출처다 — scripts/run.sh가 여기서 읽어(docker compose config)
+# 떠 있는 컨테이너의 CPU·메모리 제한, PostgreSQL의 current_setting, 떠 있는 GC와 견준다(docs/measurement.md 7절). 실행 기록에 남는 것은 6절.
 name: connection-pool-lab
 
 services:
@@ -63,7 +64,9 @@ services:
       POOL_CONNECTION_TIMEOUT_MS: ${POOL_CONNECTION_TIMEOUT_MS:-30000}
       VIRTUAL_THREADS: ${VIRTUAL_THREADS:-false}
       SAMPLE_INTERVAL_MS: ${SAMPLE_INTERVAL_MS:-50}
-      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
+      # GC를 명시한다: 메모리 768m(1792MB 아래)에서 JDK 25는 SerialGC를 고른다(잰 것: ADR-000 2절). 운영 서비스의 기본과 같은 G1로 고정.
+      # scripts/run.sh가 이 줄의 -XX:+Use<이름>GC와 떠 있는 GC(/settings의 runtime.garbageCollectors)를 견준다.
+      JAVA_TOOL_OPTIONS: -XX:+UseG1GC -XX:MaxRAMPercentage=75
     ports:
       - "8091:8080"
 
