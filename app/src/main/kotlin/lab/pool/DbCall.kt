@@ -18,16 +18,36 @@ fun epochMicros(): Long {
 }
 
 /**
- * 요청 하나의 시계. 벽시계는 요청에 든 때([startUs]) 한 번만 읽고, 그 뒤의 시각은 [startUs] + 단조 시계(`System.nanoTime`)의
- * 경과로 낸다 — 한 요청 안의 경과 시간(연결 대기, 쿼리 시간)은 그 사이에 벽시계가 옮겨져도(NTP 등) 흔들리지 않고,
- * 시각은 k6·PostgreSQL의 벽시계와 견줄 수 있다.
+ * 한 실행의 시계. 벽시계는 기준을 잡을 때 한 번만 읽고([Base] — 벽시계 μs와 `System.nanoTime`을 함께), 측정 기록의 시각은
+ * 모두 "기준 벽시계 + 단조 시계의 경과"로 낸다 — 요청 기록의 칸 전부와 풀 표본의 `atMs`가 한 기준에서 나오므로 서로 다른
+ * 요청·표본을 견주는 차는 그 사이에 벽시계가 옮겨져도(NTP 등) 흔들리지 않는다. 시각은 k6·PostgreSQL의 벽시계와 견줄 수 있다.
+ * 기준은 앱이 뜰 때 한 번, 그리고 측정 기록을 비울 때(DELETE /records — 실행의 시작, [PoolSampler.reset]) 다시 잡는다.
  */
-class RequestClock private constructor(val startUs: Long, private val startNanos: Long) {
-    fun nowUs(): Long = startUs + (System.nanoTime() - startNanos) / 1_000
-
-    companion object {
-        fun start(): RequestClock = RequestClock(epochMicros(), System.nanoTime())
+@Component
+class RunClock {
+    class Base(private val wallUs: Long, private val nanos: Long) {
+        fun nowUs(): Long = wallUs + (System.nanoTime() - nanos) / 1_000
     }
+
+    @Volatile
+    private var base = newBase()
+
+    fun nowUs(): Long = base.nowUs()
+
+    /** 요청 하나의 시계 — 요청에 든 때의 기준을 끝까지 쓴다(그 사이에 기준을 다시 잡아도 한 기록 안의 칸은 한 기준). */
+    fun startRequest(): RequestClock = RequestClock(base)
+
+    fun reset() {
+        base = newBase()
+    }
+
+    private fun newBase() = Base(epochMicros(), System.nanoTime())
+}
+
+/** 요청 하나의 시계: 요청에 든 때의 [RunClock.Base]와 그때의 시각([startUs]). */
+class RequestClock(private val base: RunClock.Base) {
+    val startUs: Long = base.nowUs()
+    fun nowUs(): Long = base.nowUs()
 }
 
 /** 요청 하나의 결과(시각 기록의 `result`). 뜻: docs/measurement.md 2-2절. */
@@ -67,40 +87,53 @@ class DbCall(
         var queryStartUs: Long? = null
         var queryEndUs: Long? = null
         var result = DbResult.OK
-        var error: Throwable? = null
+        var error: Throwable? = null // 먼저 난 예외. 뒤에 난 것은 여기에 addSuppressed로 묶는다(덮지 않는다)
+        var fatal: Error? = null // 어느 단계에서든 처음 난 JVM Error — 기록을 남긴 뒤 던진다
         var value: T? = null
+        fun failed(e: Throwable, as_: DbResult) {
+            if (error == null) {
+                result = as_
+                error = e
+            } else {
+                error!!.addSuppressed(e)
+            }
+            if (e is Error && fatal == null) fatal = e
+        }
         try {
             val connection: Connection? = try {
                 dataSource.connection
             } catch (e: Throwable) {
                 // Hikari: connection-timeout 안에 연결을 받지 못하면 SQLTransientConnectionException
-                result = if (e is SQLTransientConnectionException) DbResult.ACQUIRE_TIMEOUT else DbResult.ACQUIRE_ERROR
-                error = e
+                failed(e, if (e is SQLTransientConnectionException) DbResult.ACQUIRE_TIMEOUT else DbResult.ACQUIRE_ERROR)
                 null
             }
             acquireEndUs = clock.nowUs()
             if (connection != null) {
-                try {
-                    queryStartUs = clock.nowUs()
+                queryStartUs = clock.nowUs()
+                val bound = try {
                     TransactionSynchronizationManager.bindResource(dataSource, ConnectionHolder(connection))
+                    true
+                } catch (e: Throwable) {
+                    failed(e, DbResult.QUERY_ERROR)
+                    false
+                }
+                if (bound) {
                     try {
                         value = query(jdbcClient)
-                    } finally {
-                        TransactionSynchronizationManager.unbindResource(dataSource)
-                    }
-                } catch (e: Throwable) {
-                    result = DbResult.QUERY_ERROR
-                    error = e
-                } finally {
-                    queryEndUs = clock.nowUs()
-                    try {
-                        connection.close() // 풀에 돌려준다
                     } catch (e: Throwable) {
-                        if (error == null) {
-                            result = DbResult.QUERY_ERROR
-                            error = e
-                        }
+                        failed(e, DbResult.QUERY_ERROR)
                     }
+                    try {
+                        TransactionSynchronizationManager.unbindResource(dataSource)
+                    } catch (e: Throwable) {
+                        failed(e, DbResult.QUERY_ERROR)
+                    }
+                }
+                queryEndUs = clock.nowUs()
+                try {
+                    connection.close() // 풀에 돌려준다
+                } catch (e: Throwable) {
+                    failed(e, DbResult.QUERY_ERROR)
                 }
             }
         } finally {
@@ -112,7 +145,7 @@ class DbCall(
             )
             inflight.decrementAndGet()
         }
-        if (error is Error) throw error // 기록은 남기고 JVM의 오류는 삼키지 않는다
+        fatal?.let { throw it } // 기록은 남기고 JVM의 오류는 삼키지 않는다(앞선 예외의 suppressed여도)
         return DbOutcome(result, value)
     }
 

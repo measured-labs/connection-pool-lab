@@ -14,11 +14,11 @@ import org.springframework.web.bind.annotation.RestController
  * 둘 다 `X-Request-Id`(부하 도구가 만든 id)가 없거나 비면 400이고 시각 기록을 남기지 않는다.
  */
 @RestController
-class OrderController(private val db: DbCall) {
+class OrderController(private val db: DbCall, private val runClock: RunClock) {
 
     @GetMapping("/orders/{id}")
     fun fast(@RequestHeader("X-Request-Id", required = false) requestId: String?, @PathVariable id: Long): ResponseEntity<Any> {
-        val clock = RequestClock.start()
+        val clock = runClock.startRequest()
         if (requestId.isNullOrBlank()) return ResponseEntity.badRequest().body(mapOf("error" to "X-Request-Id가 없다"))
         val outcome = db.run(requestId, "fast", clock) { jdbc ->
             jdbc.sql("select id, customer_id, customer_email, amount, status, created_at::text as created_at from orders where id = :id")
@@ -34,7 +34,7 @@ class OrderController(private val db: DbCall) {
 
     @GetMapping("/orders/count-by-email")
     fun slow(@RequestHeader("X-Request-Id", required = false) requestId: String?, @RequestParam email: String): ResponseEntity<Any> {
-        val clock = RequestClock.start()
+        val clock = runClock.startRequest()
         if (requestId.isNullOrBlank()) return ResponseEntity.badRequest().body(mapOf("error" to "X-Request-Id가 없다"))
         val outcome = db.run(requestId, "slow", clock) { jdbc ->
             jdbc.sql("select count(*) from orders where lower(customer_email) = lower(:email)")

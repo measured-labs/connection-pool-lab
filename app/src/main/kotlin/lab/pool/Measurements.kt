@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
 // (형식: docs/measurement.md 1·2절). 앱이 다시 뜨면 사라진다.
 
 /**
- * 요청 하나(DbCall을 거친 것). 시각은 μs — 요청에 든 때의 벽시계 + 단조 시계의 경과(RequestClock). 연결을 얻지 못했으면 query* 칸은 null.
+ * 요청 하나(DbCall을 거친 것). 시각은 μs — 요청에 든 때의 실행 기준 벽시계 + 단조 시계의 경과(RunClock). 연결을 얻지 못했으면 query* 칸은 null.
  * 실패(`result`가 ok가 아님)면 [errorClass]는 잡은 예외의 클래스 이름, [sqlState]는 그 cause 사슬의 SQLState(없으면 null). ok면 둘 다 null.
  */
 data class TimingRecord(
@@ -45,7 +45,7 @@ class RequestTimings {
     fun reset() = records.clear()
 }
 
-/** 풀 표본 하나. 시각은 벽시계 ms. 값은 HikariPoolMXBean에서 한 번에 하나씩 읽는다(네 값이 한 순간의 것은 아니다). */
+/** 풀 표본 하나. 시각은 ms — 실행의 기준 벽시계 + 단조 경과(RunClock). 값은 HikariPoolMXBean에서 한 번에 하나씩 읽는다(네 값이 한 순간의 것은 아니다). */
 data class PoolSample(val atMs: Long, val active: Int, val idle: Int, val awaiting: Int, val total: Int)
 
 /**
@@ -55,6 +55,7 @@ data class PoolSample(val atMs: Long, val active: Int, val idle: Int, val awaiti
 @Component
 class PoolSampler(
     private val dataSource: HikariDataSource,
+    private val clock: RunClock,
     @Value("\${pool-lab.sample-interval-ms}") val intervalMs: Long,
 ) {
     private val samples = ConcurrentLinkedQueue<PoolSample>()
@@ -69,16 +70,21 @@ class PoolSampler(
         executor.scheduleAtFixedRate(::sample, 0, intervalMs, TimeUnit.MILLISECONDS)
     }
 
+    // 표본 하나를 뜨는 것과 비우기(기준을 다시 잡기)는 서로를 기다린다 — 옛 기준의 표본이 비운 뒤에 들어가지 않게.
+    @Synchronized
     private fun sample() {
         val pool = dataSource.hikariPoolMXBean ?: return
         if (count.get() >= MAX_SAMPLES) { overflow.set(true); return }
-        samples.add(PoolSample(System.currentTimeMillis(), pool.activeConnections, pool.idleConnections, pool.threadsAwaitingConnection, pool.totalConnections))
+        samples.add(PoolSample(clock.nowUs() / 1_000, pool.activeConnections, pool.idleConnections, pool.threadsAwaitingConnection, pool.totalConnections))
         count.incrementAndGet()
     }
 
     fun snapshot(): Map<String, Any> = linkedMapOf("intervalMs" to intervalMs, "overflow" to overflow.get(), "samples" to samples.toList())
 
+    /** 표본을 비우고 실행의 시계 기준을 다시 잡는다(DELETE /records — 실행의 시작). */
+    @Synchronized
     fun reset() {
+        clock.reset()
         samples.clear(); count.set(0); overflow.set(false)
     }
 
@@ -97,7 +103,7 @@ class MeasurementController(private val timings: RequestTimings, private val sam
     @GetMapping("/samples")
     fun samples() = sampler.snapshot()
 
-    /** 시각 기록과 풀 표본을 비운다. */
+    /** 시각 기록과 풀 표본을 비우고 시계의 기준을 다시 잡는다. 그때 처리 중이던 요청의 기록은 비운 뒤에 남고 옛 기준을 쓴다. */
     @DeleteMapping("/records")
     fun reset(): ResponseEntity<Void> {
         timings.reset()
