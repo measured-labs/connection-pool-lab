@@ -212,7 +212,7 @@ analyzer --run <실행 폴더> [--expect <기대 파일>]
 | `expect.json` | 견준 기대 파일의 사본 |
 | `report.json`, `metrics.tsv`, `analyzer-stdout.txt` | 5절 |
 
-**커밋하는 것**: `runs/`는 gitignore다. 결과의 근거가 되는 실행만 `runs/<묶음 이름>.tar.gz`로 묶어 넣는다 — 묶음에는 실행 폴더마다 분석기의 입력 다섯과 `config.env`·`settings.json`·`pg-settings.csv`·`image-check.txt`·`expect.json`·`report.json`·`metrics.tsv`·`db/`를 넣고, k6의 원본 로그와 워밍업 로그는 넣지 않는다(정답 줄은 `answers.jsonl`에 있다). 다시 계산: 묶음을 `runs/`에 풀고 `docker compose -f compose.yaml -p connection-pool-lab run --rm --no-deps analyzer --run /runs/<폴더> --expect /runs/<폴더>/expect.json`.
+**커밋하는 것**: `runs/`는 gitignore다. 결과의 근거가 되는 실행만 `runs/<묶음 이름>.tar.gz`로 묶어 넣는다 — 묶음에는 실행 폴더마다 분석기의 입력 다섯과 `config.env`·`settings.json`·`pg-settings.csv`·`image-check.txt`·`images.txt`·`expect.json`·`report.json`·`metrics.tsv`·`db/`를 넣고, k6의 원본 로그와 워밍업 로그는 넣지 않는다(정답 줄은 `answers.jsonl`에 있다). 다시 계산: 묶음을 `runs/`에 풀고 `docker compose -f compose.yaml -p connection-pool-lab run --rm --no-deps analyzer --run /runs/<폴더> --expect /runs/<폴더>/expect.json`.
 
 ## 7. 실행 차례 (`scripts/run.sh <시나리오> <반복 번호>`)
 

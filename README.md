@@ -2,8 +2,8 @@
 
 긴 조회가 몇 개 섞였을 때 DB 연결이 바닥나면서 상관없는 API까지 느려지는 과정을 재현해 재고, 풀 크기와 타임아웃과 격리 방식을 하나씩 바꿔 가며 상황별로 무엇을 고를지 정하는 실험 저장소다. 질문마다 ADR(결정 기록)을 하나씩 쓰고, 가설과 합격 기준을 먼저 적은 뒤 측정하고 결정한다.
 
-- 스택(예정): Kotlin, Spring Boot, HikariCP, PostgreSQL 16, k6, Docker
-- 진행 상황(2026-11-30): 설계 문서만 있다. 코드와 측정은 아직 없다
+- 스택: Kotlin 2.4.21, Spring Boot 4.2.0(`JdbcClient`), HikariCP 7.1.0, pgjdbc 42.7.14, PostgreSQL 18.7, k6 v2.4.0, Docker(JDK 25는 컨테이너 안에서만) — 판과 까닭은 [docs/dependencies.md](docs/dependencies.md)
+- 진행 상황(2026-12-04): 베이스라인과 측정 도구(ADR-000). 답을 아는 실행(풀 3에 느린 조회 5건)을 측정 도구가 맞게 읽는 것까지 확인했다
 
 ## 질문
 
@@ -44,7 +44,7 @@
 
 질문 8은 "어떻게 알아차리나"다. 문제가 난 뒤에 조사하는 방법이 아니고, 문제가 나기 전에 보이는 지표를 찾는다.
 
-## 베이스라인 (ADR-000 예정)
+## 베이스라인 ([ADR-000](docs/adr/ADR-000-baseline.md))
 
 비교의 기준이 될 평범한 구현이다. 여기서 문제를 재현하고 하나씩 고친다.
 
@@ -65,7 +65,7 @@
 | 앞에서 묶기 | PgBouncer(트랜잭션 단위 풀링) | 서버가 여러 대일 때 DB가 받는 연결 수 |
 | 원인 없애기 | 인덱스를 만들어 긴 쿼리 자체를 없앤다 | 위 방법들과 견줄 기준. 상세는 slow-query-lab |
 
-"풀 크기 = 코어 수 x 2 + 유효 디스크 수"는 HikariCP 문서에 실린 경험식으로 알고 있다 [일반 지식 - 확인 필요]. 이 실험에서 그 식이 내 장비와 내 쿼리에서 맞는지 본다.
+"풀 크기 = 코어 수 x 2 + 유효 디스크 수"는 HikariCP 위키 "About Pool Sizing"의 "The Formula" 절에 `connections = ((core_count * 2) + effective_spindle_count)`로 실려 있다 — PostgreSQL 프로젝트가 "출발점"으로 낸 식이고, 코어 수에 하이퍼스레드를 세지 않으며 데이터가 모두 캐시에 있으면 유효 디스크 수는 0이다. SSD에서 얼마나 맞는지는 분석된 적이 없다고 같은 문서가 적는다(확인 2026-12-04 — `docs/research/dependencies-draft.md` 2-2절). 컨테이너에서는 코어 수가 `cpus` 제한이 된다. 이 실험에서 그 식이 내 장비와 내 쿼리에서 맞는지 본다.
 
 ## 잴 것
 
@@ -83,7 +83,7 @@
 ## 실험 환경
 
 - 서버 PC에서 앱과 DB를 Docker로 띄우고 CPU와 메모리를 제한한다. 부하 발생기(k6)는 같은 LAN의 다른 PC에서 돌린다.
-- 조건마다 여러 번 반복하고 중앙값을 쓴다. 반복 횟수와 예열 시간은 ADR-000에서 정한다.
+- 조건마다 여러 번 반복하고 중앙값을 쓴다. 반복 횟수(조건당 3번 + 대조군으로 시작)와 예열(10초 + 느린 조회 1건)은 ADR-000에서 정했다.
 - seat-reservation-lab에서 겪은 것: 측정 도중 디스크 쓰기 속도가 떨어지는 지점이 있어 처리량이 꺾였다. 이 실험은 읽기 위주라 영향이 적을 것으로 보지만 대조군(느린 조회 없음)을 항상 함께 잰다.
 
 ## 진행 순서
@@ -111,6 +111,23 @@
 - [seat-reservation-lab](https://github.com/measured-labs/seat-reservation-lab) ADR-002: 짧은 쿼리에서의 풀 크기.
 - slow-query-lab: 긴 쿼리를 찾아내고 인덱스로 없애는 일.
 - noisy-neighbor-lab: 한 테넌트의 폭주가 다른 테넌트에 주는 피해(쿼터, 공정 큐).
+
+## 실행
+
+이미지를 짓는 명령은 하나다(`scripts/build.sh` — 코드 해시를 이미지 표지로 넣고, 띄우기와 실행은 짓지 않고 표지만 본다). 조건은 환경 변수로만 바꾼다.
+
+```bash
+scripts/build.sh                          # 코드가 바뀌었을 때만 짓는다(FORCE=yes면 늘)
+POOL_SIZE=3 scripts/up.sh                 # DB와 앱(호스트 포트 8091). 조건: POOL_SIZE, POOL_CONNECTION_TIMEOUT_MS, VIRTUAL_THREADS, SAMPLE_INTERVAL_MS
+scripts/load-data.sh                      # 주문 300만 행
+scripts/scene-pool3.sh                    # 핵심 장면: 풀 3에 느린 조회 5건 — 사용 중 3, 대기 2, 빠른 조회 하나가 기다리는 것을 화면에서 본다
+POOL_SIZE=3 scripts/run.sh calibration 1  # 답을 아는 실행(기록: runs/, 종료 코드 0 통과 · 1 실행 실패 · 2 기대와 다름)
+POOL_SIZE=3 scripts/run.sh control 1      # 대조군(느린 조회 없음)
+scripts/down.sh                           # 컨테이너와 데이터 볼륨을 내린다(이미지는 남는다)
+scripts/test.sh                           # 분석기의 단위 테스트(컨테이너 안)
+```
+
+기록의 꼴과 지표의 정의는 [docs/measurement.md](docs/measurement.md).
 
 ## 진행 방식
 
