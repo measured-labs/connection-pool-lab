@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# 실행 한 번: 확인 → 이미지 확인(짓지 않는다 — scripts/build.sh) → 설정 기록 → 워밍업 → 기록 비우기 → 부하(+ DB 표본) → 가라앉기
+#   → 내보내기 → 이미지 재확인 → 분석.
+#   scripts/run.sh <시나리오> <반복 번호>
+#   시나리오: calibration(답을 아는 실행 — 느린 조회 5건) | control(대조군 — 느린 조회 없음). 부하 모양은 아래 표, 까닭은 ADR-000 4절.
+# 조건은 환경 변수로만 준다 — 앱도 같은 값으로 띄워 둔다(scripts/up.sh). 떠 있는 앱의 /settings가 이 값과 다르면 실행 실패:
+#   POOL_SIZE(기본 10), POOL_CONNECTION_TIMEOUT_MS(기본 30000), VIRTUAL_THREADS(기본 false), SAMPLE_INTERVAL_MS(기본 50).
+# 기대 파일: EXPECT(주면 꼭 있어야 한다). 주지 않으면 load/expectations/<시나리오>.json이 있을 때만.
+# 기록: runs/<시나리오>-<YYYYMMDDTHHMMSS>-r<번호>/ (꼴은 docs/measurement.md 6절)
+# 종료 코드: 0 통과 · 1 실행 실패(또는 분석기의 입력 오류) · 2 분석 결과가 기대와 다름.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/lib.sh
+
+SCENARIO=${1:?"시나리오(calibration|control)"}
+REP=${2:?"반복 번호"}
+[[ $REP =~ ^[0-9]+$ ]] || die "반복 번호 '$REP' 는 0 이상의 정수"
+
+# 부하 모양. RATE·DURATION_SECONDS = 빠른 조회, SLOW_COUNT건을 SLOW_AT_SECONDS에 동시에. MAX_VUS = 빠른 조회의 VU(도착률 × 가장 긴 대기보다 크게).
+# 타임아웃: k6 기본 60s를 쓰지 않는다 — 빠른 조회 20s(풀 대기 상한 30s보다 짧다 — 먼저 끊는 쪽이 k6임을 기록), 느린 조회 60s.
+case "$SCENARIO" in
+  calibration) SLOW_COUNT=5 ;;
+  control)     SLOW_COUNT=0 ;;
+  *) die "모르는 시나리오 '$SCENARIO'" ;;
+esac
+RATE=20; DURATION_SECONDS=30; SLOW_AT_SECONDS=10; MAX_VUS=200; FAST_TIMEOUT=20s; SLOW_TIMEOUT=60s
+SLOW_EMAIL=customer123@example.com
+SETTLE_TIMEOUT_SECONDS=${SETTLE_TIMEOUT_SECONDS:-30}
+DB_SAMPLE_INTERVAL=0.2 # 초 — pg_stat_activity 표본(psql \watch 한 세션)
+WARMUP_SECONDS=10
+
+POOL_SIZE=${POOL_SIZE:-10}
+POOL_CONNECTION_TIMEOUT_MS=${POOL_CONNECTION_TIMEOUT_MS:-30000}
+VIRTUAL_THREADS=${VIRTUAL_THREADS:-false}
+SAMPLE_INTERVAL_MS=${SAMPLE_INTERVAL_MS:-50}
+for v in POOL_SIZE POOL_CONNECTION_TIMEOUT_MS SAMPLE_INTERVAL_MS; do [[ ${!v} =~ ^[1-9][0-9]*$ ]] || die "$v '${!v}' 는 1 이상의 정수"; done
+[[ $VIRTUAL_THREADS == true || $VIRTUAL_THREADS == false ]] || die "VIRTUAL_THREADS '$VIRTUAL_THREADS' 는 true|false"
+if [[ -n ${EXPECT:-} ]]; then
+  [[ -f $EXPECT ]] || die "EXPECT '$EXPECT' 가 없다"
+elif [[ -f load/expectations/${SCENARIO}.json ]]; then
+  EXPECT=load/expectations/${SCENARIO}.json
+fi
+PLANNED_FAST=$((RATE * DURATION_SECONDS))
+k6_line=$(require_k6)
+K6_BIN=$(command -v "${K6:-k6}")
+
+NAME="${SCENARIO}-$(date +%Y%m%dT%H%M%S)-r${REP}"
+OUT="runs/${NAME}"
+mkdir -p "$OUT/db"
+log "실행 $NAME"
+
+# 1. 확인: 두 컨테이너가 떠 있고 앱이 준비됐다. 이미지가 지금 코드로 지어졌고 앱이 그 이미지로 떠 있다(짓지 않는다).
+require_running
+wait_ready
+log "이미지 확인(짓지 않는다)"
+require_images running > "$OUT/image-check.txt"
+
+# 2. 설정 기록 — 바꾼 것과 같게 둔 것. 떠 있는 값(/settings, pg_settings)과 조건을 견준다.
+git_commit=$(git rev-parse HEAD 2>/dev/null) || git_commit=모름
+if git_status=$(git status --porcelain 2>/dev/null); then [[ -z $git_status ]] && git_dirty=no || git_dirty=yes; else git_dirty=모름; git_status=""; fi
+limits() { docker inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$("${COMPOSE[@]}" ps -q "$1")"; }
+app_limits=$(limits app) || die "앱 컨테이너의 자원 제한을 읽지 못했다"
+db_limits=$(limits postgres) || die "DB 컨테이너의 자원 제한을 읽지 못했다"
+read -r app_nanocpus app_mem <<< "$app_limits"
+read -r db_nanocpus db_mem <<< "$db_limits"
+table_rows=$(psql_lab "select count(*) from orders") || die "주문 표를 읽지 못했다 — scripts/load-data.sh"
+[[ $table_rows == "$DATA_ROWS" ]] || die "주문 표의 행 수가 $table_rows 다(정한 것 $DATA_ROWS) — scripts/load-data.sh"
+table_bytes=$(psql_lab "select pg_relation_size('orders') || ' ' || pg_total_relation_size('orders')") || die "표의 크기를 읽지 못했다"
+{
+  echo "scenario=$SCENARIO"
+  echo "rep=$REP"
+  echo "started_at=$(date -Iseconds)"
+  echo "git_commit=$git_commit"
+  echo "git_dirty=$git_dirty"
+  echo "git_dirty_paths=$(awk '{print $NF}' <<< "$git_status" | paste -sd' ' -)"
+  echo "pool_size=$POOL_SIZE"
+  echo "pool_connection_timeout_ms=$POOL_CONNECTION_TIMEOUT_MS"
+  echo "virtual_threads=$VIRTUAL_THREADS"
+  echo "sample_interval_ms=$SAMPLE_INTERVAL_MS"
+  echo "rate_per_second=$RATE"
+  echo "duration_seconds=$DURATION_SECONDS"
+  echo "slow_count=$SLOW_COUNT"
+  echo "slow_at_seconds=$SLOW_AT_SECONDS"
+  echo "slow_email=$SLOW_EMAIL"
+  echo "planned_fast=$PLANNED_FAST"
+  echo "k6_max_vus=$MAX_VUS"
+  echo "k6_fast_timeout=$FAST_TIMEOUT"
+  echo "k6_slow_timeout=$SLOW_TIMEOUT"
+  echo "k6_version=${k6_line%%$'\t'*}"
+  echo "k6_sha256=${k6_line##*$'\t'}"
+  echo "warmup_seconds=$WARMUP_SECONDS"
+  echo "settle_timeout_seconds=$SETTLE_TIMEOUT_SECONDS"
+  echo "db_sample_interval_seconds=$DB_SAMPLE_INTERVAL"
+  echo "expect=${EXPECT:-}"
+  echo "table_rows=$table_rows"
+  echo "table_bytes_heap_total=$table_bytes"
+  echo "app_nano_cpus=$app_nanocpus"
+  echo "app_memory_bytes=$app_mem"
+  echo "db_nano_cpus=$db_nanocpus"
+  echo "db_memory_bytes=$db_mem"
+  echo "host_nproc=$(nproc)"
+  echo "host_mem_total_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+  echo "host_loadavg_start=$(cat /proc/loadavg)"
+} > "$OUT/config.env"
+"${COMPOSE[@]}" images app postgres > "$OUT/images.txt"
+docker image inspect --format '{{index .RepoDigests 0}}' postgres:18.7 >> "$OUT/images.txt"
+curl -sf "$APP_URL/settings" > "$OUT/settings.json" || die "/settings를 받지 못했다"
+psql_csv "select name, setting, unit, source from pg_settings order by name" > "$OUT/pg-settings.csv"
+
+# 2-1. 조건이 실제로 걸렸나(떠 있는 객체의 값). 다르면 앱을 이 조건으로 다시 띄운다(scripts/up.sh에 같은 환경 변수).
+want() { # <jq 식> <기대 값> <뜻>
+  local got
+  got=$(jq -r "$1" "$OUT/settings.json") || die "settings.json을 읽지 못했다"
+  [[ $got == "$2" ]] || die "$3: 떠 있는 값 $got, 이 실행의 조건 $2 — 앱을 이 조건으로 다시 띄운다(scripts/up.sh)"
+}
+want .hikari.maximumPoolSize "$POOL_SIZE" "풀 크기"
+want .hikari.minimumIdle "$POOL_SIZE" "최소 유휴 연결"
+want .hikari.connectionTimeoutMs "$POOL_CONNECTION_TIMEOUT_MS" "연결 대기 상한"
+want .tomcat.executorVirtualThreads "$VIRTUAL_THREADS" "스레드 방식"
+want .sampler.intervalMs "$SAMPLE_INTERVAL_MS" "풀 표본 간격"
+want .jdbcTemplate.sameDataSourceAsDbCall true "JdbcTemplate과 DbCall의 DataSource"
+pg_setting() { awk -F, -v n="$1" '$1 == n { print $2 }' "$OUT/pg-settings.csv"; }
+[[ $(pg_setting max_parallel_workers_per_gather) == 0 ]] || die "PostgreSQL max_parallel_workers_per_gather 가 0이 아니다"
+[[ $(pg_setting jit) == off ]] || die "PostgreSQL jit 가 off가 아니다"
+
+k6_common=(-e BASE_URL="$APP_URL" -e MAX_VUS="$MAX_VUS" -e FAST_TIMEOUT="$FAST_TIMEOUT" -e SLOW_TIMEOUT="$SLOW_TIMEOUT"
+  -e ROWS="$DATA_ROWS" -e SLOW_EMAIL="$SLOW_EMAIL")
+
+# 3. 워밍업: 빠른 조회 RATE/s × WARMUP_SECONDS, 1초에 느린 조회 1건(JVM과 표의 페이지를 데운다). 모두 200이 아니면 멈춘다.
+log "워밍업 ${RATE}/s × ${WARMUP_SECONDS}s + 느린 조회 1건"
+"$K6_BIN" run -q "${k6_common[@]}" -e RUN_ID="warmup-${NAME}" -e RATE="$RATE" -e DURATION_SECONDS="$WARMUP_SECONDS" \
+  -e SLOW_COUNT=1 -e SLOW_AT_SECONDS=1 --log-output=file="$OUT/warmup-k6-log.txt" --log-format=raw load/pool.js \
+  > "$OUT/warmup-k6-stdout.txt" 2>&1 || die "워밍업 k6가 실패했다 — $OUT/warmup-k6-stdout.txt"
+warm_sent=$(grep -c '^{"type":"answer"' "$OUT/warmup-k6-log.txt" || true)
+warm_ok=$(grep -c '"status":200,' "$OUT/warmup-k6-log.txt" || true)
+echo "warmup=${warm_ok}/${warm_sent} 200" >> "$OUT/config.env"
+[[ $warm_sent -gt $((RATE * WARMUP_SECONDS)) && $warm_sent == "$warm_ok" ]] || die "워밍업: ${warm_sent}건 가운데 200이 ${warm_ok}건"
+wait_drained "$SETTLE_TIMEOUT_SECONDS" > /dev/null
+
+# 4. 기록 비우기: 앱의 시각 기록·풀 표본, pg_stat_statements
+log "기록 비우기"
+curl -sf -X DELETE "$APP_URL/records" > /dev/null || die "DELETE /records 실패"
+psql_lab "select pg_stat_statements_reset()" > /dev/null
+left=$(curl -sf "$APP_URL/timings") || die "/timings를 받지 못했다"
+[[ $left == "[]" ]] || die "비운 뒤에도 시각 기록이 남았다"
+
+# 5. 부하. DB 표본은 psql 한 세션이 \watch로 정한 수만큼 뜨고 스스로 끝난다(부하 시간 + 여유 10초).
+#    앱의 연결만 센다(application_name = pgjdbc 기본 'PostgreSQL JDBC Driver' — 이 표본 세션과 실행 스크립트의 psql은 빠진다).
+db_samples=$(awk -v d="$DURATION_SECONDS" -v i="$DB_SAMPLE_INTERVAL" 'BEGIN { printf "%d", (d + 10) / i }')
+"${COMPOSE[@]}" exec -T postgres psql -U lab -d lab -v ON_ERROR_STOP=1 -qAt -F, > "$OUT/db-activity.body" 2> "$OUT/db-activity.err" <<SQL &
+select (extract(epoch from clock_timestamp()) * 1000)::bigint,
+       count(*) filter (where state = 'active'),
+       count(*) filter (where state = 'idle'),
+       count(*) filter (where state like 'idle in transaction%'),
+       count(*)
+from pg_stat_activity
+where backend_type = 'client backend' and datname = 'lab' and application_name = 'PostgreSQL JDBC Driver'
+\watch i=${DB_SAMPLE_INTERVAL} c=${db_samples}
+SQL
+db_pid=$!
+log "부하: 빠른 조회 ${RATE}/s × ${DURATION_SECONDS}s, 느린 조회 ${SLOW_COUNT}건 @${SLOW_AT_SECONDS}s"
+set +e
+"$K6_BIN" run "${k6_common[@]}" -e RUN_ID="$NAME" -e RATE="$RATE" -e DURATION_SECONDS="$DURATION_SECONDS" \
+  -e SLOW_COUNT="$SLOW_COUNT" -e SLOW_AT_SECONDS="$SLOW_AT_SECONDS" \
+  --log-output=file="$OUT/k6-log.txt" --log-format=raw --summary-export="$OUT/k6-summary.json" load/pool.js > "$OUT/k6-stdout.txt" 2>&1
+k6_rc=$?
+wait "$db_pid"
+db_rc=$?
+set -e
+((k6_rc == 0)) || die "k6가 실패했다(종료 코드 $k6_rc) — $OUT/k6-stdout.txt"
+((db_rc == 0)) || die "DB 표본 psql이 실패했다(종료 코드 $db_rc) — $OUT/db-activity.err"
+{ echo "at_ms,active,idle,idle_in_transaction,total"; grep -v '^$' "$OUT/db-activity.body"; } > "$OUT/db-activity.csv"
+rm -f "$OUT/db-activity.body"
+[[ -s $OUT/db-activity.err ]] || rm -f "$OUT/db-activity.err"
+grep '^{"type":"answer"' "$OUT/k6-log.txt" > "$OUT/answers.jsonl" || die "정답 줄이 하나도 없다 — $OUT/k6-log.txt"
+# k6가 VU가 모자라 보내지 못한 반복(dropped_iterations). 0이면 요약에 지표가 아예 없다.
+grep -q '"dropped_iterations"' "$OUT/k6-summary.json" && die "k6가 보내지 못한 반복이 있다 — $OUT/k6-summary.json"
+# 시작한 반복마다 정답 한 줄이어야 한다(k6 요약의 iterations). 빠른 조회는 RATE × DURATION_SECONDS건이거나 1건 더 —
+# k6 v2.4.0의 constant-arrival-rate가 끝 경계(30.000s)에 반복 하나를 더 시작하기도 한다(같은 조건에서 600과 601을 모두 봤다 — ADR-000 4절).
+answers=$(wc -l < "$OUT/answers.jsonl")
+iterations=$(jq -r '.metrics.iterations.count' "$OUT/k6-summary.json") || die "k6 요약에서 iterations를 읽지 못했다"
+echo "k6_iterations=$iterations" >> "$OUT/config.env"
+[[ $answers == "$iterations" ]] || die "정답 줄이 ${answers}개다(k6가 시작한 반복 $iterations)"
+fast_answers=$(grep -c '"endpoint":"fast"' "$OUT/answers.jsonl" || true)
+slow_answers=$(grep -c '"endpoint":"slow"' "$OUT/answers.jsonl" || true)
+[[ $slow_answers == "$SLOW_COUNT" ]] || die "느린 조회의 정답이 ${slow_answers}건이다(계획 $SLOW_COUNT)"
+((fast_answers == PLANNED_FAST || fast_answers == PLANNED_FAST + 1)) || die "빠른 조회의 정답이 ${fast_answers}건이다(계획 $PLANNED_FAST 또는 +1)"
+
+# 6. 가라앉기: 앱 안에서 아직 도는 요청(k6가 먼저 끊은 것 포함)이 0이 될 때까지.
+log "가라앉기 — 처리 중인 요청이 0이 될 때까지(최대 ${SETTLE_TIMEOUT_SECONDS}s)"
+settled_ms=$(wait_drained "$SETTLE_TIMEOUT_SECONDS")
+echo "settled_after_ms=$settled_ms" >> "$OUT/config.env"
+require_running
+
+# 7. 내보내기: 요청별 시각 기록, 풀 표본, pg_stat_statements
+curl -sf "$APP_URL/timings" > "$OUT/timings.json" || die "/timings를 받지 못했다"
+curl -sf "$APP_URL/samples" > "$OUT/samples.json" || die "/samples를 받지 못했다"
+psql_csv "select s.queryid, s.calls, s.total_exec_time, s.mean_exec_time, s.max_exec_time, s.rows, s.shared_blks_hit, s.shared_blks_read, s.query
+  from pg_stat_statements s join pg_database d on d.oid = s.dbid where d.datname = 'lab' order by s.total_exec_time desc" > "$OUT/db/pg-stat-statements.csv"
+echo "host_loadavg_end=$(cat /proc/loadavg)" >> "$OUT/config.env"
+
+# 8. 분석(컨테이너 안). 분석 직전에 이미지를 한 번 더 확인한다(짓지 않는다).
+args=(--run "/runs/${NAME}")
+if [[ -n ${EXPECT:-} ]]; then
+  cp "$EXPECT" "$OUT/expect.json"
+  args+=(--expect "/runs/${NAME}/expect.json")
+fi
+require_images running > /dev/null
+set +e
+"${COMPOSE[@]}" run --rm --no-deps --user "$(id -u):$(id -g)" analyzer "${args[@]}" > "$OUT/analyzer-stdout.txt"
+rc=$?
+set -e
+grep -E '^(판정|  - )' "$OUT/analyzer-stdout.txt" >&2 || true
+log "기록: $OUT (분석 종료 코드 $rc)"
+exit "$rc"

@@ -1,0 +1,16 @@
+{
+  "answers.fast.count": {"min": 600, "max": 601},
+  "answers.slow.count": {"min": 5, "max": 5},
+  "server.fast.count": {"min": 600, "max": 601},
+  "server.slow.count": {"min": 5, "max": 5},
+  "answers.fast.errors": {"max": 0},
+  "answers.slow.errors": {"max": 0},
+  "pool.maximumPoolSize": {"min": 3, "max": 3},
+  "pool.activeMax": {"min": 3, "max": 3},
+  "pool.awaitingMax": {"min": 2},
+  "slow.waitedOver100msCount": {"min": 2, "max": 2},
+  "slow.waitMatchMaxGapMs": {"max": 50},
+  "fast.saturated.count": {"min": 1},
+  "fast.saturated.waitShare": {"min": 0.9},
+  "fast.outside.waitMs.p99": {"max": 5}
+}
