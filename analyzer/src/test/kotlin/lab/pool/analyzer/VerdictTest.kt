@@ -225,4 +225,27 @@ class VerdictTest {
         assertTrue(matchAt in 0 until verdictAt, "짝 줄은 판정 줄 앞")
         assertTrue(lines.take(matchAt).all { it.contains("\t") && !it.startsWith("slowWaitMatch") }, "짝 줄 앞은 지표 줄")
     }
+
+    // ---------- 문서 0171493: 지수 표기의 경계는 지수 없는 10진으로 ----------
+
+    @Test
+    fun `지수 표기 경계 - 1e3은 1000`() =
+        baseline().run(expect = """{"pool.activeMax":{"min":1e3}}""").assertFail("pool.activeMax: 2 — 기대 [1000, null] 밖")
+
+    @Test
+    fun `지수 표기 경계 - 1_5E-4는 0_00015`() =
+        baseline().run(expect = """{"pool.activeMax":{"max":1.5E-4}}""").assertFail("pool.activeMax: 2 — 기대 [null, 0.00015] 밖")
+
+    @Test
+    fun `지수 표기 경계 - 2E+0과 1_0e1은 2와 10`() =
+        baseline().run(expect = """{"pool.activeMax":{"min":2E+0,"max":1.0e1}}""").assertPass()
+
+    @Test
+    fun `지수 표기 경계 - 값 없음 문장에도 같은 표기`() =
+        baseline().setAnswer("f2", "elapsedMs", "0").run(expect = """{"fast.saturated.waitShare":{"min":5e-1,"max":12E2}}""")
+            .assertFail("fast.saturated.waitShare: 값 없음 — 기대 [0.5, 1200]")
+
+    @Test
+    fun `지수 표기 경계 받는다 - 1e3 안이면 통과(짝)`() =
+        baseline().run(expect = """{"pool.activeMax":{"max":1e3}}""").assertPass()
 }

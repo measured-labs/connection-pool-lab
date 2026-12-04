@@ -151,12 +151,13 @@ object Analyzer {
     private val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
     private val classpath = System.getProperty("java.class.path")
 
-    fun run(dir: Path?, args: List<String>): RunResult {
+    /** cwd = 분석기를 부른 곳(상대 경로 `.`·`..`·`--expect` 같은 이름의 폴더를 풀 기준). null이면 테스트 JVM의 곳. */
+    fun run(dir: Path?, args: List<String>, cwd: Path? = null): RunResult {
         val out = Files.createTempFile("out-", ".txt")
         val err = Files.createTempFile("err-", ".txt")
         // 한국어 출력이 컨테이너의 로캘 때문에 깨지지 않게 표준 출력·오류의 인코딩만 UTF-8로 둔다.
         val cmd = listOf(java, "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", classpath, "lab.pool.analyzer.MainKt") + args
-        val p = ProcessBuilder(cmd).redirectOutput(out.toFile()).redirectError(err.toFile()).start()
+        val p = ProcessBuilder(cmd).directory(cwd?.toFile()).redirectOutput(out.toFile()).redirectError(err.toFile()).start()
         if (!p.waitFor(120, TimeUnit.SECONDS)) {
             p.destroyForcibly()
             fail("분석기가 120초 안에 끝나지 않았다: $args")

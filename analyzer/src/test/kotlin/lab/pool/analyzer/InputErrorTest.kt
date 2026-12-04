@@ -319,6 +319,7 @@ class InputErrorTest {
     private fun utf8Case(name: String, bytes: ByteArray): Fixture = when (name) {
         "answers.jsonl" -> baseline().setAnswer("f3", "note", q(marker)).let { withBytes(it, name, it.answersFile(), bytes) }
         "timings.json" -> baseline().setTiming("f3", "note", q(marker)).let { withBytes(it, name, it.timingsFile(), bytes) }
+        "samples.json" -> baseline().setSample(2, "note", q(marker)).let { withBytes(it, name, it.samplesFile(), bytes) }
         "settings.json" -> baseline().copy(settings = """{"hikari":{"poolName":"$marker","maximumPoolSize":2}}""")
             .let { withBytes(it, name, it.settings, bytes) }
         else -> error(name)
@@ -326,8 +327,9 @@ class InputErrorTest {
 
     @TestFactory
     fun `파일 - UTF-8로 읽지 못하면 입력 오류, 올바른 UTF-8은 받는다`() =
-        // samples.json·db-activity.csv·기대 파일은 모르는 칸이나 자유 문자열 자리가 문서에 없어 나쁜 바이트를 다른 규칙과 떼어 넣을 수 없다.
-        listOf("answers.jsonl", "timings.json", "settings.json").flatMap { name ->
+        // samples.json은 2-3절이 모르는 칸을 무시하게 정해(문서 0171493) 표본의 모르는 칸에 넣는다.
+        // db-activity.csv·기대 파일은 모르는 칸이나 자유 문자열 자리가 문서에 없어 나쁜 바이트를 다른 규칙과 떼어 넣을 수 없다.
+        listOf("answers.jsonl", "timings.json", "samples.json", "settings.json").flatMap { name ->
             listOf(
                 DynamicTest.dynamicTest("$name 나쁜 바이트") { rejects(utf8Case(name, badUtf8)) },
                 DynamicTest.dynamicTest("$name 한국어(받는다)") { accepts(utf8Case(name, goodUtf8)) },
@@ -394,5 +396,78 @@ class InputErrorTest {
         )
         kotlin.test.assertTrue(r.stderr.lines().none { it.startsWith("입력 오류: ") }, "입력 오류가 아니다")
         kotlin.test.assertFalse(Files.exists(d.resolve("metrics.tsv")), "분석기 오류인데 metrics.tsv가 남았다")
+    }
+
+    // ---------- 문서 0171493 ----------
+
+    // 2-3: 풀 표본의 모르는 칸은 무시한다(객체와 표본 모두). 받는 쪽: 종료 0이고 지표가 기준 기록과 같다.
+    @Test
+    fun `풀 표본 받는다 - 객체와 표본의 모르는 칸은 무시하고 지표가 같다`() {
+        val b = baseline()
+        val f = b.copy(samples = b.samples.mapIndexed { i, s -> if (i == 1) s + ("phase" to q("load")) else s })
+        val text = f.samplesFile().removeSuffix("}") + ""","sampler":{"thread":"pool-sampler"}}"""
+        val r = accepts(f.copy(samplesText = text))
+        kotlin.test.assertEquals(BaselineTest.EXPECTED_TSV.joinToString("") { (k, v) -> "$k\t$v\n" }, r.tsvText)
+    }
+
+    @Test
+    fun `풀 표본 - 모르는 칸을 더해도 아는 칸의 꼴 검사는 그대로(짝)`() =
+        rejects(baseline().setSample(1, "phase", q("load")).setSample(1, "active", q("2")))
+
+    // 3절 지우는 곳: `--`로 시작하는 값은 폴더가 아니라 빠진 값으로 본다 — 그 이름의 폴더가 있어도 지우지 않는다.
+    private fun staleDir(parent: java.nio.file.Path, name: String) = parent.resolve(name).also {
+        Files.createDirectories(it)
+        it.resolve("report.json").writeText(STALE_REPORT)
+        it.resolve("metrics.tsv").writeText(STALE_TSV)
+    }
+
+    @Test
+    fun `지우는 곳 - run 뒤가 --expect면 그 이름의 폴더도 지우지 않는다`() {
+        val cwd = Files.createTempDirectory("cwd-")
+        val named = staleDir(cwd, "--expect")
+        val x = Files.createTempFile("e-", ".json").also { it.writeText("""{"pool.activeMax":{"max":10}}""") }
+        val r = Analyzer.run(null, listOf("--run", "--expect", x.toString()), cwd = cwd)
+        r.assertInputError()
+        kotlin.test.assertEquals(listOf(true, true), staleExists(named), "'--expect' 폴더의 보고는 남아야 한다")
+    }
+
+    @Test
+    fun `지우는 곳 - run 뒤가 모두 --로 시작하면 지우지 않는다`() {
+        val cwd = Files.createTempDirectory("cwd-")
+        val a = staleDir(cwd, "--verbose")
+        val b = staleDir(cwd, "--run")
+        val r = Analyzer.run(null, listOf("--run", "--run", "--verbose"), cwd = cwd)
+        r.assertInputError()
+        kotlin.test.assertEquals(listOf(true, true, true, true), staleExists(a) + staleExists(b))
+    }
+
+    @Test
+    fun `지우는 곳 - run 폴더 뒤의 모르는 인자(값 없음)는 그 폴더를 지운다(짝)`() {
+        val d = dirWithBaseline()
+        Analyzer.run(d, listOf("--run", d.toString(), "--unknown")).assertInputError()
+    }
+
+    @Test
+    fun `지우는 곳 - 점 상대 경로는 부른 곳의 폴더로 보고 지운다`() {
+        val d = dirWithBaseline()
+        Analyzer.run(d, listOf("--run", ".", "--unknown"), cwd = d).assertInputError()
+    }
+
+    @Test
+    fun `지우는 곳 - 점점 상대 경로는 부른 곳의 위 폴더로 보고 지운다`() {
+        val d = dirWithBaseline()
+        val sub = Files.createDirectories(d.resolve("sub"))
+        val inner = staleDir(d, "sub") // 부른 곳 자신의 보고는 남아야 한다
+        Analyzer.run(d, listOf("--run", "..", "--unknown"), cwd = sub).assertInputError()
+        kotlin.test.assertEquals(listOf(true, true), staleExists(inner), "부른 곳(sub)의 보고는 지우지 않는다")
+        kotlin.test.assertEquals(sub, inner)
+    }
+
+    @Test
+    fun `점 상대 경로 받는다 - 유효한 실행 폴더면 종료 0이고 그 폴더에 보고를 쓴다`() {
+        val d = dirWithBaseline()
+        val r = Analyzer.run(d, listOf("--run", "."), cwd = d)
+        r.assertExit(0)
+        kotlin.test.assertEquals(BaselineTest.EXPECTED_TSV.joinToString("") { (k, v) -> "$k\t$v\n" }, r.tsvText)
     }
 }
