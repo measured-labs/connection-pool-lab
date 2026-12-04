@@ -123,6 +123,7 @@ scripts/load-data.sh                      # 주문 300만 행
 scripts/scene-pool3.sh                    # 핵심 장면: 풀 3에 느린 조회 5건 — 사용 중 3, 대기 2, 빠른 조회 하나가 기다리는 것을 화면에서 본다
 POOL_SIZE=3 scripts/run.sh calibration 1  # 답을 아는 실행(기록: runs/, 종료 코드 0 통과 · 1 실행 실패 · 2 기대와 다름)
 POOL_SIZE=3 scripts/run.sh control 1      # 대조군(느린 조회 없음)
+# 기대 파일(load/expectations/<시나리오>.json 또는 EXPECT=<파일>)이 없으면 실패한다. 기대 없이 돌리려면 EXPECT=none
 scripts/down.sh                           # 컨테이너와 데이터 볼륨을 내린다(이미지는 남는다)
 scripts/test.sh                           # 분석기의 단위 테스트(컨테이너 안)
 ```

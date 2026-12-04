@@ -41,7 +41,7 @@
 
 ## 3. 숨은 기본값 — 명시한 곳과 떠 있는 값
 
-설정 파일: 앱 `app/src/main/resources/application.yml`, DB `compose.yaml`의 `command`. 떠 있는 값은 실행마다 `settings.json`(앱)과 `pg-settings.csv`(DB)에 남는다. 아래 "떠 있는 값"은 2026-12-04 보정 실행의 것이다.
+설정 파일: 앱 `app/src/main/resources/application.yml`, DB `compose.yaml`의 `command`. 떠 있는 값은 실행마다 `settings.json`(앱)과 `pg-settings.csv`(DB)에 남고, 실행 스크립트가 두 파일의 명시한 값과 견준다(`docs/measurement.md` 7절). 아래 "떠 있는 값"은 2026-12-04 보정 실행의 것이다.
 
 | 무엇 | 명시한 값 | 떠 있는 값 | 비고 |
 |---|---|---|---|
@@ -60,11 +60,12 @@
 | PostgreSQL `max_parallel_workers_per_gather` | **0**(기본 2) | 0 | 까닭: ADR-000 3절 |
 | PostgreSQL `jit` | **off**(기본 on) | off | 까닭: ADR-000 3절 |
 | PostgreSQL `io_method` · `io_workers` · `track_io_timing` | worker · 3 · on | 같음 | `track_io_timing`은 기본 off — `pg_stat_statements`의 I/O 시간을 채우려고 켰다 |
+| JVM의 GC | `-XX:+UseG1GC`(compose.yaml의 `JAVA_TOOL_OPTIONS`) | `G1 Young Generation`·`G1 Concurrent GC`·`G1 Old Generation`(`/settings`의 `runtime.garbageCollectors`) | 주지 않으면 메모리 768m에서 JDK 25가 SerialGC를 고른다 — 까닭: ADR-000 2절. 실행 스크립트가 견준다 |
 
 ## 4. 조사 문서와 실제가 달랐던 것
 
 - 조사 문서와 실제 판은 모두 같았다(표 1). 조사가 "확인하지 못함"으로 남긴 것 가운데 이번에 본 것:
   - **k6 `constant-arrival-rate`의 반복 수**: 20/s × 30s에서 600건인 실행과 601건인 실행이 모두 나왔다(같은 스크립트·조건). 끝 경계에 반복 하나를 더 시작하는 때가 있다. 실행 스크립트는 정답 줄 수를 k6가 시작한 반복 수(`iterations`)와 견주고, 빠른 조회 수는 600 또는 601을 받는다.
-  - **`per-vu-iterations`의 동시 출발**: 느린 조회 5건의 `sentAtMs`가 모두 같은 ms였다(보정 실행 — ADR-000 5절).
+  - **`per-vu-iterations`의 동시 출발**: 느린 조회 5건의 `sentAtMs`가 0~1ms 안이었다(보정 실행). 지금은 실행마다 분석기의 `slow.sentSpreadMs`로 보고 보정의 기대가 상한을 둔다(ADR-000 5절).
   - **initdb가 `max_connections`·`shared_buffers`를 줄이는지**: 명시한 값이 그대로 떠 있다(`pg-settings.csv`의 `source = command line`).
 - JIT: 조사는 "큰 훑기는 JIT 컴파일 시간이 섞인다"고 적었지만, 이 표(300만 행)에서는 느린 조회의 계획 비용(78,334)이 `jit_above_cost`(100,000)보다 작아 `jit = on`이어도 JIT가 돌지 않았다(`EXPLAIN ANALYZE`에 JIT 절이 없다). 그래도 off로 고정했다 — ADR-000 3절.
