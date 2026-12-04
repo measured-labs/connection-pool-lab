@@ -1,0 +1,52 @@
+# 숨은 기본값을 모두 명시한다 — 기본과 같은 값도 적는다(값과 출처: docs/dependencies.md). 떠 있는 값은 GET /settings가
+# 떠 있는 객체에서 읽어 내고 scripts/run.sh가 실행마다 settings.json으로 남긴다. 조건은 환경 변수로만 바뀐다(compose.yaml).
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max: 200 # 가상 스레드를 켜면 쓰이지 않는다
+      min-spare: 10
+      max-queue-capacity: 2147483647 # Boot 기본. 스레드가 다 차면 거절하지 않고 실행기 큐에 쌓는다
+    accept-count: 100
+    max-connections: 8192
+    connection-timeout: 20s
+    keep-alive-timeout: 20s
+
+spring:
+  threads:
+    virtual:
+      enabled: ${VIRTUAL_THREADS:false} # task 02에서만 조건으로 켠다
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+    hikari:
+      pool-name: main
+      maximum-pool-size: ${POOL_SIZE:10}
+      minimum-idle: ${POOL_SIZE:10} # 풀 크기와 같게 — 처음부터 다 찬다(연결을 만드는 시간이 측정에 섞이지 않게)
+      connection-timeout: ${POOL_CONNECTION_TIMEOUT_MS:30000} # 250ms보다 작으면 Hikari가 경고와 함께 30000으로 바꾼다 — /settings로 확인
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      keepalive-time: 120000
+      validation-timeout: 5000
+      leak-detection-threshold: 0
+      data-source-properties: # pgjdbc 42.7.14(PGProperty)
+        socketTimeout: 0 # 초. 느린 쿼리를 소켓에서 끊지 않는다
+        connectTimeout: 10
+        cancelSignalTimeout: 10
+        prepareThreshold: 5
+        preparedStatementCacheQueries: 256
+        tcpKeepAlive: false
+        # loginTimeout은 주지 않는다 — Hikari가 connection-timeout에서 계산해 덮어쓴다(/settings에 떠 있는 값)
+  jdbc:
+    template:
+      query-timeout: 0s # 0 = 끊지 않는다(JDBC). 주지 않으면 드라이버 기본(0)과 같지만 명시한다
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+
+pool-lab:
+  sample-interval-ms: ${SAMPLE_INTERVAL_MS:50} # 풀 표본 간격

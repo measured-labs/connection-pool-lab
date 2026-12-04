@@ -1,0 +1,11 @@
+.git
+.gradle
+.kotlin
+.idea
+**/build
+runs
+docs
+load
+scripts
+infra
+README.md
