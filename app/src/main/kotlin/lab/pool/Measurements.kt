@@ -18,7 +18,10 @@ import java.util.concurrent.atomic.AtomicInteger
 // 측정 기록: 요청별 시각 기록과 풀 표본. 둘 다 메모리에만 두고 실행 스크립트가 부하 뒤 끝점으로 받아 실행 기록에 남긴다
 // (형식: docs/measurement.md 1·2절). 앱이 다시 뜨면 사라진다.
 
-/** 요청 하나(DbCall을 거친 것). 시각은 벽시계 μs. 연결을 얻지 못했으면 query* 칸은 null. */
+/**
+ * 요청 하나(DbCall을 거친 것). 시각은 μs — 요청에 든 때의 벽시계 + 단조 시계의 경과(RequestClock). 연결을 얻지 못했으면 query* 칸은 null.
+ * 실패(`result`가 ok가 아님)면 [errorClass]는 잡은 예외의 클래스 이름, [sqlState]는 그 cause 사슬의 SQLState(없으면 null). ok면 둘 다 null.
+ */
 data class TimingRecord(
     val requestId: String,
     val endpoint: String,
@@ -29,6 +32,8 @@ data class TimingRecord(
     val queryEndUs: Long?,
     val endUs: Long,
     val result: String,
+    val errorClass: String?,
+    val sqlState: String?,
 )
 
 /** 단순화: 상한 없이 메모리에 쌓는다 — 실행 하나(수천 건)마다 비우는 실험용. 실행 하나가 수십만 건을 넘게 되면 상한을 둔다. */

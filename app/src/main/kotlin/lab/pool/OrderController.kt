@@ -18,9 +18,9 @@ class OrderController(private val db: DbCall) {
 
     @GetMapping("/orders/{id}")
     fun fast(@RequestHeader("X-Request-Id", required = false) requestId: String?, @PathVariable id: Long): ResponseEntity<Any> {
-        val startUs = epochMicros()
+        val clock = RequestClock.start()
         if (requestId.isNullOrBlank()) return ResponseEntity.badRequest().body(mapOf("error" to "X-Request-Id가 없다"))
-        val outcome = db.run(requestId, "fast", startUs) { jdbc ->
+        val outcome = db.run(requestId, "fast", clock) { jdbc ->
             jdbc.sql("select id, customer_id, customer_email, amount, status, created_at::text as created_at from orders where id = :id")
                 .param("id", id)
                 .query()
@@ -34,9 +34,9 @@ class OrderController(private val db: DbCall) {
 
     @GetMapping("/orders/count-by-email")
     fun slow(@RequestHeader("X-Request-Id", required = false) requestId: String?, @RequestParam email: String): ResponseEntity<Any> {
-        val startUs = epochMicros()
+        val clock = RequestClock.start()
         if (requestId.isNullOrBlank()) return ResponseEntity.badRequest().body(mapOf("error" to "X-Request-Id가 없다"))
-        val outcome = db.run(requestId, "slow", startUs) { jdbc ->
+        val outcome = db.run(requestId, "slow", clock) { jdbc ->
             jdbc.sql("select count(*) from orders where lower(customer_email) = lower(:email)")
                 .param("email", email)
                 .query(Long::class.java)
