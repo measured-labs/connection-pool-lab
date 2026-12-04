@@ -60,6 +60,7 @@
 | PostgreSQL `max_parallel_workers_per_gather` | **0**(기본 2) | 0 | 까닭: ADR-000 3절 |
 | PostgreSQL `jit` | **off**(기본 on) | off | 까닭: ADR-000 3절 |
 | PostgreSQL `io_method` · `io_workers` · `track_io_timing` | worker · 3 · on | 같음 | `track_io_timing`은 기본 off — `pg_stat_statements`의 I/O 시간을 채우려고 켰다 |
+| JVM의 힙 상한 | `-XX:MaxRAMPercentage=75`(compose.yaml의 `JAVA_TOOL_OPTIONS`, 기본 25) | `maxMemoryBytes` 603979776(768m의 75% = 576MiB) | 까닭: ADR-000 2절. 실행 스크립트가 `JAVA_TOOL_OPTIONS` 전체를 `runtime.inputArguments`와 견준다 |
 | JVM의 GC | `-XX:+UseG1GC`(compose.yaml의 `JAVA_TOOL_OPTIONS`) | `G1 Young Generation`·`G1 Concurrent GC`·`G1 Old Generation`(`/settings`의 `runtime.garbageCollectors`) | 주지 않으면 메모리 768m에서 JDK 25가 SerialGC를 고른다 — 까닭: ADR-000 2절. 실행 스크립트가 견준다 |
 
 ## 4. 조사 문서와 실제가 달랐던 것

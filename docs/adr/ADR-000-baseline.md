@@ -21,6 +21,7 @@
 | 포트 | 앱 8091(호스트). DB는 호스트에 열지 않는다 | 이 컴퓨터에서 듣지 않던 포트, 통신 실험의 8081~8083과 겹치지 않는다. `scripts/up.sh`가 띄우기 전에 비었는지 본다 |
 | 자원 | DB `cpus: 2`·`mem_limit: 1g`, 앱 `cpus: 2`·`mem_limit: 768m` | 통신 실험의 DB와 같은 값. 표(325MB)가 DB 컨테이너의 메모리(shared_buffers 128MB + 페이지 캐시)에 들어간다 — 훑기가 디스크를 기다리지 않는다(`EXPLAIN (ANALYZE, BUFFERS)`의 I/O 시간 2~5ms) |
 | JVM의 GC | **G1**(`JAVA_TOOL_OPTIONS`에 `-XX:+UseG1GC`) | 명시하지 않으면 메모리 768m(1792MB 아래)에서 JDK 25가 SerialGC를 고른다 — 잰 것(12-04): 같은 컨테이너·환경에서 `java -Xlog:gc -version`이 `Using Serial`(`UseSerialGC = true {ergonomic}`), 떠 있던 앱 프로세스의 스레드에 G1 스레드가 없었다. 운영 서비스의 기본과 같은 G1로 고정한다. 실행 스크립트가 떠 있는 GC의 이름(`/settings`의 `runtime.garbageCollectors`)을 compose.yaml과 견준다. 이 ADR의 첫 판(커밋 `76f2eb7`의 보정 기록)은 SerialGC로 쟀다 |
+| JVM의 힙 상한 | 컨테이너 메모리의 **75%**(`-XX:MaxRAMPercentage=75` — 768m에서 576MiB, 떠 있는 `maxMemoryBytes` 603,979,776) | 첫 구현부터 있던 값이다. 주지 않으면 JDK 기본 25%(192MiB)라 힙이 작아 GC가 잦아질 수 있다. 나머지 25%(192MiB)는 힙 밖(메타스페이스, 코드 캐시, Tomcat 스레드 200개의 스택, 직접 버퍼)에 남긴다. 힙 비율은 GC의 빈도와 멈춤을 바꾸므로 측정 조건이다 — 실행 스크립트가 compose.yaml의 `JAVA_TOOL_OPTIONS` 전체를 떠 있는 JVM이 받은 옵션(`/settings`의 `runtime.inputArguments`)과 견주고 힙 상한을 실행 기록에 남긴다 |
 
 느린 조회의 꼴과 행 수를 고른 측정(2026-12-04, DB `cpus: 2`, 병렬 워커 0, 혼자 돌 때):
 

@@ -17,7 +17,7 @@
 - 두 끝점 모두 머리 `X-Request-Id`(부하 도구가 만든 id)가 없거나 비면 400이고 **시각 기록을 남기지 않는다**.
 - 응답: 결과가 `ok`면 200(빠른 조회에서 행이 없으면 404 — 데이터상 생기지 않는다), `acquire-timeout`·`acquire-error`면 503, `query-error`면 500.
 
-시각은 모두 **벽시계의 시각**이다(앱 μs, k6·표본 ms). 앱, k6, PostgreSQL이 한 컴퓨터의 같은 시계를 쓴다. 앱의 시각 기록은 요청이 컨트롤러에 든 때(`startUs`) 벽시계를 한 번 읽고, 그 요청의 나머지 시각은 `startUs` + 단조 시계(`System.nanoTime`)의 경과로 낸다 — 그래서 한 요청 안의 차(연결 대기, 쿼리 시간)는 그 사이에 벽시계가 옮겨져도(NTP 등) 흔들리지 않는다. 풀 표본의 `atMs`는 표본마다 벽시계를 읽는다.
+시각은 모두 **벽시계의 시각**이다(앱 μs, k6·표본 ms). 앱, k6, PostgreSQL이 한 컴퓨터의 같은 시계를 쓴다. 앱은 **기준을 한 번만** 잡는다: 기준을 잡을 때 벽시계(μs)와 단조 시계(`System.nanoTime`)를 함께 읽고, 앱이 내는 시각(시각 기록의 칸 전부, 풀 표본의 `atMs`)은 모두 "기준 벽시계 + 단조 시계의 경과"다. 기준은 앱이 뜰 때 한 번, 그리고 `DELETE /records`(실행의 시작)마다 다시 잡는다. 그래서 한 실행 안에서 앱이 낸 시각끼리의 차(한 요청 안의 대기·쿼리 시간, 서로 다른 요청끼리의 차, 요청과 풀 표본의 차)는 그 사이에 벽시계가 옮겨져도(NTP 등) 흔들리지 않는다. **한계**: k6의 `sentAtMs`·`elapsedMs`와 DB 표본의 `at_ms`는 각자 그때의 벽시계를 읽는다 — 앱의 시각과 이것들을 견주는 것(표본이 부하를 덮는지, 짝 없는 기록 밖의 정답–기록 시각 비교)은 두 시계 사이의 비교라, 실행 중에 벽시계가 옮겨지면 그만큼 어긋난다(8절).
 
 ## 1. 앱의 측정 기록 — 끝점
 
@@ -25,7 +25,7 @@
 |---|---|
 | `GET /timings` | 시각 기록의 JSON 배열(기록된 차례). 원소의 꼴은 2-2절 |
 | `GET /samples` | 풀 표본 `{"intervalMs": n, "overflow": 불, "samples": [...]}`(2-3절) |
-| `DELETE /records` | 시각 기록과 풀 표본을 비운다(204) |
+| `DELETE /records` | 시각 기록과 풀 표본을 비우고 시계의 기준을 다시 잡는다(204). 그때 처리 중이던 요청의 기록은 비운 뒤의 기록에 남고, 그 요청이 시작한 때의 옛 기준으로 시각을 낸다(한 기록 안의 칸은 늘 한 기준) — 실행 스크립트는 처리 중인 요청이 0이 된 뒤에 비우고, 비운 뒤 기록이 비었는지 본다(7절) |
 | `GET /inflight` | `{"inflight": n}` — `DbCall` 안에 든 요청 수. 0이면 그때까지 든 요청의 시각 기록이 모두 남았다 |
 | `GET /settings` | 떠 있는 설정(6절의 `settings.json`) |
 
@@ -59,7 +59,7 @@ JSON 배열(비어도 된다). 원소 = `DbCall`을 거친 요청 하나. 모르
 |---|---|---|
 | `requestId` | 비지 않은 문자열 | 받은 `X-Request-Id` |
 | `endpoint` | `"fast"` · `"slow"` | |
-| `startUs` | 0 이상의 JSON 정수(μs) | 요청이 컨트롤러에 든 때의 벽시계(Tomcat의 큐에서 기다린 시간은 들지 않는다). 아래 시각들은 이것 + 단조 시계의 경과(0절) |
+| `startUs` | 0 이상의 JSON 정수(μs) | 요청이 컨트롤러에 든 때(Tomcat의 큐에서 기다린 시간은 들지 않는다). 이 칸과 아래 시각들은 모두 실행의 기준 벽시계 + 단조 시계의 경과(0절) |
 | `acquireStartUs` | 같음 | 풀에 연결을 달라고 한 때 |
 | `acquireEndUs` | 같음 | 연결을 받은 때, 또는 받지 못하고 실패한 때 |
 | `queryStartUs` · `queryEndUs` | 같음, 또는 `null`(칸이 없어도 `null`) | 쿼리를 시작한 때(받은 연결을 스레드에 묶기 직전 — 묶기는 1μs 아래)와 끝난 때(실패로 끝나도 끝난 때, 연결을 돌려주기 전). 연결을 받지 못했으면 둘 다 `null` |
@@ -79,7 +79,7 @@ JSON 배열(비어도 된다). 원소 = `DbCall`을 거친 요청 하나. 모르
 
 ### 2-3. `samples.json` — 풀 표본(앱 `GET /samples`)
 
-`{"intervalMs": 1 이상의 JSON 정수, "overflow": true|false, "samples": [표본...]}`. 표본 = `atMs`(벽시계 ms), `active`(빌려 간 연결), `idle`(쉬는 연결), `awaiting`(연결을 기다리는 스레드 — `threadsAwaitingConnection`), `total`(전체 연결) — 모두 0 이상의 JSON 정수. 네 값은 한 번에 하나씩 읽어 한 순간의 것이 아닐 수 있다(합이 맞지 않을 수 있다 — 분석기는 합을 검사하지 않는다).
+`{"intervalMs": 1 이상의 JSON 정수, "overflow": true|false, "samples": [표본...]}`. 모르는 칸은 무시한다(객체와 표본 모두). 표본 = `atMs`(ms — 시각 기록과 같은 기준, 0절. μs를 1000으로 나눠 버린 값), `active`(빌려 간 연결), `idle`(쉬는 연결), `awaiting`(연결을 기다리는 스레드 — `threadsAwaitingConnection`), `total`(전체 연결) — 모두 0 이상의 JSON 정수. 네 값은 한 번에 하나씩 읽어 한 순간의 것이 아닐 수 있다(합이 맞지 않을 수 있다 — 분석기는 합을 검사하지 않는다).
 
 ### 2-4. `db-activity.csv` — DB 표본(실행 스크립트가 `pg_stat_activity`에서)
 
@@ -95,9 +95,9 @@ JSON 객체. 분석기가 읽는 것은 `hikari.maximumPoolSize`(1 이상의 JSO
 
 ## 3. 입력 오류 — 종료 코드 1
 
-입력 오류면 지표를 내지 않는다: `report.json`·`metrics.tsv`를 쓰지 않고, 실행 폴더에 있던 것은 지운다. 표준 오류에 `입력 오류: <까닭>` 한 줄. 분석기 자신의 예외(입력 오류로 가르지 못한 결함)도 같게 끝낸다 — 한 줄이 `분석기 오류: <예외 클래스>: <메시지>`이고 종료 1, 보고를 쓰지 않고 있던 것은 지운다.
+입력 오류면 지표를 내지 않는다: `report.json`·`metrics.tsv`를 쓰지 않고, 실행 폴더에 있던 것은 지운다. 표준 오류에 `입력 오류: <까닭>` 한 줄. 분석기 자신의 예외(입력 오류로 가르지 못한 것 — 예: 실행 폴더에 쓸 권한이 없어 `report.json`을 쓰지 못함)도 같게 끝낸다 — 한 줄이 `분석기 오류: <예외 클래스>: <메시지>`이고 종료 1, 보고를 쓰지 않고 있던 것은 지운다.
 
-**지우는 곳**: 인자 가운데 `--run` 바로 뒤에 오는 값마다 그 폴더의 `report.json`·`metrics.tsv` — 인자 오류여도 그렇다(예: `--run <폴더> --verbose x`, `--run`·`--expect`가 두 번, `--run <폴더> --expect`처럼 값이 없음). `--run` 바로 뒤의 값이 하나도 없으면(`--run`이 없음, `--run`이 맨 끝) 실행 폴더를 알 수 없어 지우지 않는다. 그 폴더가 없으면 지울 것도 없다.
+**지우는 곳**: 인자 가운데 `--run` 바로 뒤에 오는 값마다 그 폴더의 `report.json`·`metrics.tsv` 둘(그 밖의 파일은 지우지 않는다) — 인자 오류여도 그렇다(예: `--run <폴더> --verbose x`, `--run`·`--expect`가 두 번, `--run <폴더> --expect`처럼 값이 없음). 단 `--`로 시작하는 값은 폴더가 아니라 빠진 값(다음 인자의 이름)으로 보아 지우지 않는다(예: `--run --expect x`는 아무것도 지우지 않는다). `.`·`..` 같은 상대 경로는 사용자가 가리킨 실행 폴더로 보고 그대로 쓴다(분석기를 부른 곳 기준). `--run` 바로 뒤의 값이 하나도 없으면(`--run`이 없음, `--run`이 맨 끝, 뒤가 모두 `--`로 시작) 실행 폴더를 알 수 없어 지우지 않는다. 그 폴더가 없으면 지울 것도 없다.
 
 - **인자**: `--run <폴더>`(꼭)와 `--expect <파일>`(선택)만 받는다. 차례는 상관없다. 모르는 인자, 값이 없는 인자, 같은 인자가 두 번(같은 값이어도), `--run`이 없음 → 1. `--run`의 폴더가 없음 → 1.
 - **파일**: 다섯 파일 가운데 하나라도 없음, UTF-8로 읽지 못함(UTF-8이 아닌 바이트, 읽기 권한 없음 등), 비었음(공백뿐 포함), JSON 파일이 JSON이 아님 → 1.
@@ -207,7 +207,7 @@ analyzer --run <실행 폴더> [--expect <기대 파일>]
 - `metrics.tsv`: 지표마다 한 줄 `<이름>\t<값>\n`, 이름의 문자열 오름차순(UTF-16 단위의 사전순). 값은 소수 셋째 자리에서 반올림(HALF_UP)하고 끝의 0과 소수점을 지운 10진 표기(`601`, `0.998`, `5072.776`, `0`), `null`은 `null`.
 - `report.json`: `{"verdict": "pass"|"fail", "expect": <기대 파일의 파일 이름 또는 null>, "differences": [문자열...], "metrics": {이름: 값(metrics.tsv와 같게 반올림한 수, 또는 null)}, "slowWaitMatches": [4-4절의 짝...]}`. `verdict`는 다름이 없으면 `pass`.
 - `differences`의 문자열: 늘 0인 지표 `"<이름>: <값> — 늘 0이어야 한다"`, 범위 밖 `"<이름>: <값> — 기대 [<min>, <max>] 밖"`, 값 없음 `"<이름>: 값 없음 — 기대 [<min>, <max>]"`. 늘 0인 지표를 먼저(`match.answersWithoutRecord`, `match.recordsWithoutAnswer`, `match.endpointMismatch`의 차례), 그다음 기대 파일의 차례.
-  - 수의 표기: `<값>`은 `metrics.tsv`와 같다(소수 셋째 자리 HALF_UP, 끝의 0과 소수점을 지움). `<min>`·`<max>`는 기대 파일에 적힌 수를 **반올림하지 않고** 끝의 0과 소수점만 지운 10진 표기(`2.001`, `0.9915`, `1`, `0`), 없는 경계는 `null`. 예: `"fast.saturated.waitShare: 0.992 — 기대 [null, 0.9915] 밖"`(값 0.99159…).
+  - 수의 표기: `<값>`은 `metrics.tsv`와 같다(소수 셋째 자리 HALF_UP, 끝의 0과 소수점을 지움). `<min>`·`<max>`는 기대 파일에 적힌 수를 **반올림하지 않고** 끝의 0과 소수점만 지운 10진 표기(`2.001`, `0.9915`, `1`, `0`), 없는 경계는 `null`. 기대 파일에 지수 표기로 적힌 수도 지수 없는 10진 표기로 낸다(`1e3` → `1000`, `1.5E-4` → `0.00015`). 예: `"fast.saturated.waitShare: 0.992 — 기대 [null, 0.9915] 밖"`(값 0.99159…).
 - 표준 출력(종료 코드 0·2일 때), 줄의 차례대로:
   1. 지표마다 `<이름>\t<값>`(값의 표기는 `metrics.tsv`와 같다. 지표 줄끼리의 차례는 정하지 않는다).
   2. 짝마다(4-4절의 차례) `slowWaitMatch\t<requestId>\twait=<waitMs>ms\treleasedBy=<releasedByRequestId>\tquery=<releasedByQueryMs>ms\tgap=<gapMs>ms\tdurationDiff=<durationDiffMs>ms` — 수의 표기는 `metrics.tsv`와 같다. 예: `slowWaitMatch\ts3\twait=290.6ms\treleasedBy=s1\tquery=290ms\tgap=0.6ms\tdurationDiff=0.6ms`.
@@ -217,10 +217,10 @@ analyzer --run <실행 폴더> [--expect <기대 파일>]
 
 | 파일 | 내용 |
 |---|---|
-| `config.env` | 시나리오·반복 번호·시각, git 커밋과 작업 트리가 깨끗했는지(`git_dirty`, 바뀐 경로), **조건**(`pool_size`, `pool_connection_timeout_ms`, `virtual_threads`, `sample_interval_ms`), 부하 모양(도착률, 시간, 느린 조회 수와 때, VU, 두 타임아웃), k6 판 줄과 sha256, 견준 기대 파일(`expect` — 경로, 또는 기대 없이 돌렸으면 `none`), 표의 행 수와 크기, 느린 조회의 조건 값인 행 수(`slow_email_rows`)와 실행 계획(`slow_plan` — 줄을 `\|`로 이음), 두 컨테이너의 CPU·메모리 제한(Docker가 읽은 값), 견준 PostgreSQL 설정과 앱 설정의 수(`pg_settings_checked`, `app_settings_checked`), 떠 있는 GC(`gc`), 호스트 CPU·메모리·load average(앞·뒤), 워밍업 결과, k6가 시작한 반복 수(`k6_iterations`), 가라앉기에 걸린 시간 |
+| `config.env` | 시나리오·반복 번호·시각, git 커밋과 작업 트리가 깨끗했는지(`git_dirty`, 바뀐 경로), **조건**(`pool_size`, `pool_connection_timeout_ms`, `virtual_threads`, `sample_interval_ms`), 부하 모양(도착률, 시간, 느린 조회 수와 때, VU, 두 타임아웃), k6 판 줄과 sha256, 견준 기대 파일(`expect` — 경로, 또는 기대 없이 돌렸으면 `none`), 표의 행 수와 크기, 느린 조회의 조건 값인 행 수(`slow_email_rows`)와 실행 계획(`slow_plan` — `EXPLAIN (FORMAT JSON)`의 노드를 위에서부터 `<노드 종류>[ on <표>][ (parallel)]`로 적어 ` > `로 이음), 두 컨테이너의 CPU·메모리 제한(Docker가 읽은 값), 견준 PostgreSQL 설정과 앱 설정의 수(`pg_settings_checked`, `app_settings_checked`), 떠 있는 GC(`gc`), 떠 있는 JVM이 받은 옵션(`jvm_options`)과 힙 상한(`heap_max_bytes`), 호스트 CPU·메모리·load average(앞·뒤), 워밍업 결과, k6가 시작한 반복 수(`k6_iterations`), 가라앉기에 걸린 시간 |
 | `image-check.txt` | 실행 앞에 확인한 이미지 표지: `code_hash`와 앱·분석기의 이미지 id(짓지 않는다 — `scripts/build.sh`) |
 | `images.txt` | 앱과 DB 컨테이너의 이미지(`docker compose images`), 그리고 `<이미지> <다이제스트>` 줄: Dockerfile의 바탕 이미지(`FROM` — 짓기와 실행에 쓴 것)와 compose.yaml의 postgres. 다이제스트는 실행 때 이 컴퓨터에 있는 그 태그의 것이다(코드 해시에는 넣지 않는다) |
-| `settings.json` | 앱의 `GET /settings`. 대부분 떠 있는 객체에서 읽은 값이다: `hikari`(풀 이름·크기·최소 유휴·연결 대기 상한·idle·maxLifetime·keepalive·검증·누수 감지, 그때의 풀 상태), `pgjdbc`(빌린 연결에서: 드라이버·서버 판, 소켓 타임아웃, `prepareThreshold` 등), `jdbcTemplate`(쿼리 타임아웃 등, `DbCall`과 같은 DataSource인지), `tomcat`(실행기 종류·가상 스레드인지·스레드 수·큐·accept count·연결 수·타임아웃), `threads.requestThreadVirtual`, `sampler`, `runtime`(Java 판, CPU 수, 힙 상한 `maxMemoryBytes`, 떠 있는 GC의 이름 `garbageCollectors`). **떠 있는 객체가 아닌 것**(떠 있는 쪽에서 읽을 API가 없거나, 떠 있는 값을 따로 낸다): `hikari.dataSourceProperties`(드라이버에 넘긴 설정 문자열), `hikari.systemProperties`(JVM 시스템 속성), `threads.virtualThreadsProperty`(설정 문자열 — 떠 있는 값은 `tomcat.executorVirtualThreads`), `pgjdbc.driverManagerLoginTimeoutSeconds`·`pgjdbc.dataSourceLoginTimeoutSeconds`(둘 다 JVM 전역 `DriverManager`의 값 — 연결 하나의 값이 아니다). 읽지 못한 값은 `"읽지 못함: <까닭>"` |
+| `settings.json` | 앱의 `GET /settings`. 대부분 떠 있는 객체에서 읽은 값이다: `hikari`(풀 이름·크기·최소 유휴·연결 대기 상한·idle·maxLifetime·keepalive·검증·누수 감지, 그때의 풀 상태), `pgjdbc`(빌린 연결에서: 드라이버·서버 판, 소켓 타임아웃, `prepareThreshold` 등), `jdbcTemplate`(쿼리 타임아웃 등, `DbCall`과 같은 DataSource인지), `tomcat`(실행기 종류·가상 스레드인지·스레드 수·큐·accept count·연결 수·타임아웃), `threads.requestThreadVirtual`, `sampler`, `runtime`(Java 판, CPU 수, 힙 상한 `maxMemoryBytes`, 떠 있는 GC의 이름 `garbageCollectors`, JVM이 받은 옵션 `inputArguments` — `JAVA_TOOL_OPTIONS` 포함). **떠 있는 객체가 아닌 것**(떠 있는 쪽에서 읽을 API가 없거나, 떠 있는 값을 따로 낸다): `hikari.dataSourceProperties`(드라이버에 넘긴 설정 문자열), `hikari.systemProperties`(JVM 시스템 속성), `threads.virtualThreadsProperty`(설정 문자열 — 떠 있는 값은 `tomcat.executorVirtualThreads`), `pgjdbc.driverManagerLoginTimeoutSeconds`·`pgjdbc.dataSourceLoginTimeoutSeconds`(둘 다 JVM 전역 `DriverManager`의 값 — 연결 하나의 값이 아니다). 읽지 못한 값은 `"읽지 못함: <까닭>"` |
 | `pg-settings.csv` | PostgreSQL의 `pg_settings` 전부(`name, setting, unit, source`) — 떠 있는 서버의 값 |
 | `warmup-k6-log.txt`, `warmup-k6-stdout.txt` | 워밍업 |
 | `k6-log.txt`, `k6-stdout.txt`, `k6-summary.json` | k6 원본 출력 |
@@ -233,19 +233,19 @@ analyzer --run <실행 폴더> [--expect <기대 파일>]
 
 ## 7. 실행 차례 (`scripts/run.sh <시나리오> <반복 번호>`)
 
-실패는 모두 표준 오류에 `실패: <까닭>` 한 줄을 내고 종료 1이다.
+실패는 표준 오류에 `실패: <까닭>` 한 줄을 내고 종료 1이다. 그렇지 않은 경로 둘: 위치 인자(시나리오, 반복 번호)가 빠지면 bash가 `scripts/run.sh: … <인자 이름>: <안내>` 한 줄을 내고 종료 1, 실패 문장을 달지 않은 명령(`set -euo pipefail`)이 실패하면 그 명령의 오류 출력만 남기고 0이 아닌 코드로 끝난다(실패를 조용히 지나치지는 않는다).
 
 0. 기대 파일: `EXPECT`(주면 꼭 있어야 한다), 주지 않으면 `load/expectations/<시나리오>.json` — 없으면 실패. 기대 없이 돌리는 것은 `EXPECT=none`으로 일부러 고를 때만(`config.env`에 `expect=none`, 분석기는 늘 0인 지표만 견준다).
 1. 두 컨테이너가 떠 있고 앱이 준비됐는지(`/actuator/health`가 200이고 최상위 `status`가 `UP`).
 2. 이미지를 짓지 않고, 앱·분석기 이미지의 표지가 지금 코드의 해시이고 앱이 그 이미지로 떠 있는지(아니면 실패 — `scripts/build.sh`, `scripts/up.sh`).
 3. 설정 기록과 견주기 — 다르면 부하 전에 실패. 기대값은 한 곳에서만 읽는다(겹쳐 적지 않는다):
    - **조건**(환경 변수) ↔ `settings.json`: 풀 크기·최소 유휴·연결 대기 상한·스레드 방식(`tomcat.executorVirtualThreads`)·표본 간격, `jdbcTemplate.sameDataSourceAsDbCall = true`.
-   - **compose.yaml**(`docker compose config`) ↔ 떠 있는 것: 앱·DB 컨테이너의 `cpus`·`mem_limit` ↔ Docker가 읽은 `NanoCpus`·`Memory`. postgres 명령의 `-c <이름>=<값>` 모두 ↔ 이 DB·역할로 연 세션의 `current_setting(<이름>)`(글자 그대로 — 데이터베이스·역할에 걸린 값이 명령줄 값을 덮으면 잡힌다). 앱 `JAVA_TOOL_OPTIONS`의 `-XX:+Use<이름>GC` ↔ `runtime.garbageCollectors`(G1이면 모든 이름이 `G1 `로 시작).
-   - **application.yml** ↔ `settings.json`: 값이 적힌 잎마다(표: `scripts/run.sh`의 `APP_SETTINGS_MAP` — 키, `settings.json`의 경로, 단위. `20s` 꼴은 단위대로 ms 또는 초로 바꾼다). `${…}`로 환경 변수를 받는 잎은 위의 조건이 본다. `spring.datasource.hikari.data-source-properties.*`는 `hikari.dataSourceProperties`의 같은 키(문자열). 표에 없는 잎이 생기면 실패한다(견주지 않고 지나가지 않게).
-   - **데이터**(`scripts/lib.sh`의 `DATA_ROWS`·`DATA_CUSTOMERS`): 주문 표의 행 수 = `DATA_ROWS`, 느린 조회의 조건 값(`lower(customer_email) = lower(<SLOW_EMAIL>)`)인 행 수 = `DATA_ROWS / DATA_CUSTOMERS`, `orders`에 기본키 밖의 인덱스가 없음, 느린 조회의 `EXPLAIN (costs off)`에 `Seq Scan on orders`가 있고 `Index`·`index`라는 낱말이 없음.
+   - **compose.yaml**(`docker compose config`) ↔ 떠 있는 것: 앱·DB 컨테이너의 `cpus`·`mem_limit` ↔ Docker가 읽은 `NanoCpus`·`Memory`. postgres 명령의 `-c <이름>=<값>` 모두 ↔ 이 DB·역할로 연 세션의 `current_setting(<이름>)`(글자 그대로 — 데이터베이스·역할에 걸린 값이 명령줄 값을 덮으면 잡힌다). 앱 `JAVA_TOOL_OPTIONS`의 `-XX:+Use<이름>GC` ↔ `runtime.garbageCollectors`(G1이면 모든 이름이 `G1 `로 시작). 앱 `JAVA_TOOL_OPTIONS` 전체(공백으로 나눈 낱낱) ↔ `runtime.inputArguments`(차례 무시, 같은 목록 — 힙 비율 `MaxRAMPercentage` 포함).
+   - **application.yml** ↔ `settings.json`: 값이 적힌 잎마다(표: `scripts/run.sh`의 `APP_SETTINGS_MAP` — 키, `settings.json`의 경로, 단위. `20s` 꼴은 단위대로 ms 또는 초로 바꾼다). `${…}`로 환경 변수를 받는 잎도 표에 있어야 하고, 표에 `조건`(위의 조건 견주기가 본다)이나 `-`(견주지 않음과 까닭)로 적혀 있어야 한다. `spring.datasource.hikari.data-source-properties.*`는 표 없이 `hikari.dataSourceProperties`의 같은 키(문자열). 표에 없는 잎이 생기거나, 값이 적힌 잎을 하나도 읽지 못하면 실패한다(견주지 않고 지나가지 않게).
+   - **데이터**(`scripts/lib.sh`의 `DATA_ROWS`·`DATA_CUSTOMERS`): 주문 표의 행 수 = `DATA_ROWS`, 느린 조회의 조건 값(`lower(customer_email) = lower(<SLOW_EMAIL>)`)인 행 수 = `DATA_ROWS / DATA_CUSTOMERS`, `orders`에 기본키 밖의 인덱스가 없음, 느린 조회의 `EXPLAIN (FORMAT JSON)`이 구조로 맞음 — `orders`를 읽는 노드가 `Seq Scan` 하나뿐이고, `Index Scan`·`Index Only Scan`·`Bitmap Index Scan`·`Bitmap Heap Scan`·`Gather`·`Gather Merge` 노드와 `Parallel Aware`인 노드가 없음(아니면 노드 목록을 실패 문장에 남긴다).
 4. 워밍업: 빠른 조회 20/s × 10초와 1초에 느린 조회 1건. 모두 200이 아니면 실패. 앱 안의 요청이 0이 될 때까지 기다린다.
 5. 기록 비우기: `DELETE /records`, `pg_stat_statements_reset()`. 시각 기록이 남았으면 실패.
-6. 부하와 DB 표본. DB 표본(psql 한 세션)을 먼저 띄우고 **첫 표본 줄이 나온 뒤에**(최대 5초 — 넘으면 실패) k6를 시작한다. k6 실패, DB 표본 실패 또는 표본이 비었음, k6가 보내지 못한 반복(`dropped_iterations`), 정답 줄 수 ≠ k6가 시작한 반복 수, 느린 조회의 정답 수 ≠ 계획, 빠른 조회의 정답 수가 `RATE × DURATION_SECONDS`도 그 +1도 아님 → 실패.
+6. 부하와 DB 표본. DB 표본(psql 한 세션, `application_name = pool-lab-db-sampler`)을 먼저 띄우고 **첫 표본 줄이 나온 뒤에**(최대 5초) k6를 시작한다. 5초를 넘기거나, 부하 뒤 표본이 정한 때(표본 시간 + 20초) 안에 끝나지 않으면 표본을 끝내고(컨테이너 안의 그 세션을 `pg_terminate_backend`로 끝내고 클라이언트가 끝났는지 확인 — 최대 10초) 실패한다. 끝내지 못했으면 그 사실을 실패 문장에 적는다. k6 실패, DB 표본 실패 또는 표본이 비었음, k6가 보내지 못한 반복(`dropped_iterations`), 정답 줄 수 ≠ k6가 시작한 반복 수, 느린 조회의 정답 수 ≠ 계획, 빠른 조회의 정답 수가 `RATE × DURATION_SECONDS`도 그 +1도 아님 → 실패.
 7. 가라앉기: `GET /inflight`가 0이 될 때까지(최대 30초, 넘으면 실패). 컨테이너가 여전히 떠 있는지.
 8. 내보내기: `timings.json`, `samples.json`, `pg-stat-statements.csv`.
 9. 이미지를 한 번 더 확인(짓지 않는다) → 분석. 실행의 종료 코드 = 분석기의 종료 코드(앞 단계의 실패는 1).
@@ -260,4 +260,4 @@ analyzer --run <실행 폴더> [--expect <기대 파일>]
 - `startUs`는 컨트롤러에 든 때다. Tomcat의 큐(스레드가 모두 찼을 때)에서 기다린 시간은 시각 기록에 없다 — 정답의 `sentAtMs`와 `startUs`의 차로 본다(이 분석기는 그 지표를 내지 않는다).
 - `queryEndUs`는 쿼리가 끝난 때이고 연결을 실제로 돌려준 때는 그 뒤(`endUs` 앞)다. `held(t)`와 짝 맞추기는 `queryEndUs`를 돌려준 때로 본다 — 차는 실측 1ms 아래(ADR-000 5절의 `gapMs`).
 - 풀 표본의 `awaiting`은 연결을 찾는 동안의 짧은 순간에도 1이 된다(Hikari의 `waiters`). `pool.awaitingSeconds`는 표본 간격(50ms) 단위로 거칠다.
-- 시계: 앱(μs)과 k6·DB(ms)는 같은 컴퓨터의 벽시계다(앱은 요청마다 벽시계를 한 번 읽고 나머지는 단조 시계의 경과 — 0절). 서버와 부하 발생기를 나누면(task 10) 시계 어긋남을 따로 다뤄야 한다.
+- 시계: 앱(μs)과 k6·DB(ms)는 같은 컴퓨터의 벽시계다. 앱은 실행마다 기준을 한 번 잡고 나머지는 단조 시계의 경과로 내지만(0절), k6·DB는 그때그때 벽시계를 읽는다 — 앱의 시각과 k6·DB의 시각을 견주는 것(표본이 부하를 덮는지 등)은 실행 중에 벽시계가 옮겨진 만큼 어긋날 수 있다. 벽시계가 한 번에 옮겨지면(step) 단조 시계는 따라가지 않아 앱의 시각과 벽시계가 벌어지므로, 실행마다(`DELETE /records`) 기준을 다시 잡아 그 벌어짐을 실행 하나 안으로 줄인다. 서버와 부하 발생기를 나누면(task 10) 시계 어긋남을 따로 다뤄야 한다.
