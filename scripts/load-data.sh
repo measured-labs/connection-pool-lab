@@ -5,10 +5,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib.sh
+# 고객마다 같은 수의 행이 되려면 행 수가 고객 수의 배수여야 하고, 7919가 고객 수와 서로소여야 한다(scripts/run.sh가 느린 조회의 조건 값인 행을 센다).
+((DATA_ROWS % DATA_CUSTOMERS == 0)) || die "DATA_ROWS($DATA_ROWS)가 DATA_CUSTOMERS($DATA_CUSTOMERS)의 배수가 아니다"
 
 "${COMPOSE[@]}" ps --status running --services | grep -qx postgres || die "postgres가 떠 있지 않다 — scripts/up.sh"
 log "적재 ${DATA_ROWS}행"
-"${COMPOSE[@]}" exec -T postgres psql -U lab -d lab -v ON_ERROR_STOP=1 -q -v rows="$DATA_ROWS" <<'SQL'
+"${COMPOSE[@]}" exec -T postgres psql -U lab -d lab -v ON_ERROR_STOP=1 -q -v rows="$DATA_ROWS" -v customers="$DATA_CUSTOMERS" <<'SQL'
 drop table if exists orders;
 create table orders (
   id bigint not null,
@@ -18,11 +20,11 @@ create table orders (
   status text not null,
   created_at timestamptz not null
 );
--- 고객 10만 명에 고루(7919는 10만과 서로소 — 행 번호가 고객을 돌아가며 고른다). 이메일은 대소문자가 섞여 있다(느린 조회가 lower로 견준다).
+-- 고객 DATA_CUSTOMERS명에 고루(7919는 고객 수 10만과 서로소 — 행 번호가 고객을 돌아가며 고른다). 이메일은 대소문자가 섞여 있다(느린 조회가 lower로 견준다).
 insert into orders
 select i, c, 'Customer' || c || '@Example.com', (i % 10000)::int, (array['new', 'paid', 'shipped', 'cancelled'])[i % 4 + 1],
        timestamptz '2026-01-01 00:00:00+00' + i * interval '1 second'
-from generate_series(1::bigint, :rows) as i, lateral (select (i * 7919 % 100000)::int as c) as k;
+from generate_series(1::bigint, :rows) as i, lateral (select (i * 7919 % :customers)::int as c) as k;
 alter table orders add primary key (id);
 vacuum (analyze) orders;
 SQL

@@ -59,7 +59,7 @@ const scenarios = {
   },
 };
 if (SLOW_COUNT > 0) {
-  // VU마다 한 번 — 모든 VU가 startTime에 함께 시작한다(동시에 나갔는지는 정답의 sentAtMs로 본다).
+  // VU마다 한 번 — 모든 VU가 startTime에 함께 시작한다(함께 나갔는지는 분석기의 slow.sentSpreadMs가 정답의 sentAtMs로 본다).
   scenarios.slow = {
     executor: 'per-vu-iterations',
     vus: SLOW_COUNT,

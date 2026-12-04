@@ -2,6 +2,7 @@
 APP_PORT=8091 # 앱의 호스트 포트. DB는 호스트에 열지 않는다(통신 실험의 8081~8083과 겹치지 않게 — ADR-000 2절)
 APP_URL=http://localhost:${APP_PORT}
 DATA_ROWS=3000000 # 주문 표의 행 수 — 모든 실행에 같다(scripts/load-data.sh가 넣고 scripts/run.sh가 센다). 고른 까닭: ADR-000 2절
+DATA_CUSTOMERS=100000 # 고객 수 — 행이 고객마다 DATA_ROWS / DATA_CUSTOMERS개(scripts/load-data.sh가 넣고 scripts/run.sh가 느린 조회의 조건 값으로 센다)
 COMPOSE=(docker compose -f compose.yaml -p connection-pool-lab)
 
 # k6: 판 줄 전체와 바이너리의 sha256을 이 값과 견준다(다르면 실패 — docs/dependencies.md 7절).
