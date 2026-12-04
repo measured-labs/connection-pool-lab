@@ -65,7 +65,8 @@ services:
       VIRTUAL_THREADS: ${VIRTUAL_THREADS:-false}
       SAMPLE_INTERVAL_MS: ${SAMPLE_INTERVAL_MS:-50}
       # GC를 명시한다: 메모리 768m(1792MB 아래)에서 JDK 25는 SerialGC를 고른다(잰 것: ADR-000 2절). 운영 서비스의 기본과 같은 G1로 고정.
-      # scripts/run.sh가 이 줄의 -XX:+Use<이름>GC와 떠 있는 GC(/settings의 runtime.garbageCollectors)를 견준다.
+      # 힙 상한은 컨테이너 메모리의 75%(기본 25%) — 까닭: ADR-000 2절. 두 옵션 모두 측정 조건이다.
+      # scripts/run.sh가 이 줄 전체를 떠 있는 JVM의 옵션(/settings의 runtime.inputArguments)과, -XX:+Use<이름>GC를 떠 있는 GC와 견준다.
       JAVA_TOOL_OPTIONS: -XX:+UseG1GC -XX:MaxRAMPercentage=75
     ports:
       - "8091:8080"

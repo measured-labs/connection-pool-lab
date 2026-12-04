@@ -62,6 +62,8 @@ class SettingsController(
             "maxMemoryBytes" to Runtime.getRuntime().maxMemory(), // 힙 상한
             // 떠 있는 GC(GarbageCollectorMXBean의 이름 — G1이면 "G1 Young Generation" 등, Serial이면 "Copy"·"MarkSweepCompact")
             "garbageCollectors" to ManagementFactory.getGarbageCollectorMXBeans().map { it.name },
+            // JVM이 받은 옵션(JAVA_TOOL_OPTIONS 포함) — 실행 스크립트가 compose.yaml의 JAVA_TOOL_OPTIONS와 견준다
+            "inputArguments" to ManagementFactory.getRuntimeMXBean().inputArguments,
         ),
     )
 

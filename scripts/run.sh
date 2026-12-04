@@ -73,9 +73,18 @@ slow_rows=$(psql_lab "select count(*) from orders where lower(customer_email) = 
 extra_indexes=$(psql_lab "select coalesce(string_agg(indexrelid::regclass::text, ' ' order by indexrelid), '') from pg_index where indrelid = 'orders'::regclass and not indisprimary") \
   || die "orders의 인덱스를 읽지 못했다"
 [[ -z $extra_indexes ]] || die "orders에 기본키 밖의 인덱스가 있다($extra_indexes) — 느린 조회가 전체를 훑지 않을 수 있다(scripts/load-data.sh)"
-slow_plan=$(psql_lab "explain (costs off) select count(*) from orders where lower(customer_email) = lower('$SLOW_EMAIL')") || die "느린 조회의 실행 계획을 읽지 못했다"
-slow_plan=$(sed 's/^ *//' <<< "$slow_plan" | paste -sd'|' -)
-[[ $slow_plan == *'Seq Scan on orders'* && $slow_plan != *[Ii]ndex* ]] || die "느린 조회의 실행 계획이 전체 훑기가 아니다: $slow_plan"
+# 계획은 구조로 본다(EXPLAIN의 JSON 노드): orders를 읽는 노드가 Seq Scan 하나뿐이고, 인덱스를 쓰는 노드(Index Scan,
+# Index Only Scan, Bitmap Index Scan, Bitmap Heap Scan)와 병렬 노드(Gather류, Parallel Aware)가 없을 때만 통과.
+plan_json=$(psql_lab "explain (format json, costs off) select count(*) from orders where lower(customer_email) = lower('$SLOW_EMAIL')") \
+  || die "느린 조회의 실행 계획을 읽지 못했다"
+slow_plan=$(jq -r '[.. | objects | select(has("Node Type"))]
+  | map(.["Node Type"] + (if .["Relation Name"] then " on " + .["Relation Name"] else "" end) + (if .["Parallel Aware"] then " (parallel)" else "" end))
+  | join(" > ")' <<< "$plan_json") && [[ -n $slow_plan ]] || die "느린 조회의 실행 계획(JSON)을 읽지 못했다: $plan_json"
+plan_ok=$(jq -r '[.. | objects | select(has("Node Type"))] as $n
+  | ([$n[] | select(.["Relation Name"] == "orders") | .["Node Type"]] == ["Seq Scan"])
+    and ([$n[] | select(.["Node Type"] | IN("Index Scan", "Index Only Scan", "Bitmap Index Scan", "Bitmap Heap Scan", "Gather", "Gather Merge"))] | length == 0)
+    and ([$n[] | select(.["Parallel Aware"] == true)] | length == 0)' <<< "$plan_json") || die "느린 조회의 실행 계획을 판정하지 못했다"
+[[ $plan_ok == true ]] || die "느린 조회의 실행 계획이 orders의 Seq Scan 하나가 아니다: $slow_plan"
 {
   echo "scenario=$SCENARIO"
   echo "rep=$REP"
@@ -174,10 +183,27 @@ gc_live=$(jq -r '.runtime.garbageCollectors | if type == "array" and length > 0 
 gc_re='^(,G1 [^,]+)+$'
 [[ ,$gc_live =~ $gc_re ]] || die "떠 있는 GC가 compose.yaml의 $gc_wanted 이 아니다($gc_live)"
 echo "gc=$gc_live" >> "$OUT/config.env"
-# 앱의 명시한 값: application.yml의 잎마다 /settings의 떠 있는 값(아래 표의 jq 경로와 단위). ${…}로 환경 변수를 받는 잎은 위의
-# 조건 견주기(want)가 본다. 표에 없는 잎이 생기면 실패한다 — 견주지 않고 지나가지 않게. 견줄 수 없는 잎은 "-"와 까닭.
+# JVM 옵션 전체: compose.yaml의 앱 JAVA_TOOL_OPTIONS(공백으로 나눈 낱낱)와 떠 있는 JVM이 받은 옵션(/settings의
+# runtime.inputArguments — RuntimeMXBean)이 같은 목록이어야 한다(차례 무시). 힙 비율(MaxRAMPercentage)도 여기서 본다.
+jvm_live=$(jq -r '.runtime.inputArguments | if type == "array" then .[] else error("없음") end' "$OUT/settings.json") \
+  || die "settings.json에 runtime.inputArguments가 없다"
+jvm_diff=$(diff <(tr ' ' '\n' <<< "$jto" | sed '/^$/d' | LC_ALL=C sort) <(LC_ALL=C sort <<< "$jvm_live") | grep '^[<>]' | paste -sd' ' -) || true
+[[ -z $jvm_diff ]] || die "앱의 JVM 옵션이 compose.yaml과 다르다(< compose.yaml의 JAVA_TOOL_OPTIONS, > 떠 있는 JVM): $jvm_diff — scripts/up.sh로 다시 띄운다"
+echo "jvm_options=$(paste -sd' ' - <<< "$jvm_live")" >> "$OUT/config.env"
+echo "heap_max_bytes=$(jq -r '.runtime.maxMemoryBytes' "$OUT/settings.json")" >> "$OUT/config.env"
+# 앱의 명시한 값: application.yml의 잎마다 /settings의 떠 있는 값(아래 표의 jq 경로와 단위). 표에 없는 잎이 생기면 실패한다
+# — 견주지 않고 지나가지 않게. ${…}로 환경 변수를 받는 잎은 표에 "조건"(위의 조건 견주기 want가 본다)이나 "-"로 적혀 있어야 한다.
+# 견줄 수 없는 잎은 "-"와 까닭. spring.datasource.hikari.data-source-properties.*는 표 없이 hikari.dataSourceProperties의 같은 키.
 APP_SETTINGS_MAP='
 server.port - 앱이 이 포트로 응답한다(compose의 8091:8080)
+spring.threads.virtual.enabled 조건 VIRTUAL_THREADS
+spring.datasource.url - 접속 정보(측정 조건이 아니다)
+spring.datasource.username - 접속 정보
+spring.datasource.password - 접속 정보
+spring.datasource.hikari.maximum-pool-size 조건 POOL_SIZE
+spring.datasource.hikari.minimum-idle 조건 POOL_SIZE
+spring.datasource.hikari.connection-timeout 조건 POOL_CONNECTION_TIMEOUT_MS
+pool-lab.sample-interval-ms 조건 SAMPLE_INTERVAL_MS
 server.tomcat.threads.max .tomcat.maxThreads
 server.tomcat.threads.min-spare .tomcat.minSpareThreads
 server.tomcat.threads.max-queue-capacity .tomcat.maxQueueSize
@@ -209,17 +235,23 @@ yml_leaves() {
     }' app/src/main/resources/application.yml
 }
 app_leaves=$(yml_leaves) || die "application.yml을 읽지 못했다"
+[[ -n $app_leaves ]] || die "application.yml에서 값이 적힌 잎을 하나도 읽지 못했다"
 app_checked=0
 while IFS='=' read -r key val; do
-  [[ $val == *'${'* ]] && continue
+  [[ -n $key ]] || die "application.yml의 잎을 읽지 못했다(빈 키)"
   if [[ $key == spring.datasource.hikari.data-source-properties.* ]]; then
     path=".hikari.dataSourceProperties[\"${key##*.}\"]"; unit=""
   else
     entry=$(awk -v k="$key" '$1 == k { print $2, $3 }' <<< "$APP_SETTINGS_MAP")
     [[ -n $entry ]] || die "application.yml의 $key 를 견줄 곳이 없다 — scripts/run.sh의 APP_SETTINGS_MAP에 더한다"
     read -r path unit <<< "$entry"
-    [[ $path == - ]] && continue
   fi
+  if [[ $val == *'${'* ]]; then
+    [[ $path == 조건 || $path == - ]] || die "application.yml의 $key 는 환경 변수를 받는데($val) APP_SETTINGS_MAP이 조건이나 -로 적지 않았다"
+    continue
+  fi
+  [[ $path == 조건 ]] && die "application.yml의 $key 는 APP_SETTINGS_MAP에 조건으로 적혔는데 환경 변수를 받지 않는다($val)"
+  [[ $path == - ]] && continue
   wanted=$val
   if [[ $val =~ ^([0-9]+)s$ ]]; then
     case $unit in
@@ -257,7 +289,21 @@ left=$(curl -sf "$APP_URL/timings") || die "/timings를 받지 못했다"
 # 5. 부하. DB 표본은 psql 한 세션이 \watch로 정한 수만큼 뜨고 스스로 끝난다(부하 시간 + 여유 10초).
 #    앱의 연결만 센다(application_name = pgjdbc 기본 'PostgreSQL JDBC Driver' — 이 표본 세션과 실행 스크립트의 psql은 빠진다).
 db_samples=$(awk -v d="$DURATION_SECONDS" -v i="$DB_SAMPLE_INTERVAL" 'BEGIN { printf "%d", (d + 10) / i }')
-"${COMPOSE[@]}" exec -T postgres psql -U lab -d lab -v ON_ERROR_STOP=1 -qAt -F, > "$OUT/db-activity.body" 2> "$OUT/db-activity.err" <<SQL &
+DB_SAMPLER_APP=pool-lab-db-sampler # 표본 세션의 application_name — 끝낼 때 이 이름으로 찾는다(세는 연결에는 들지 않는다)
+db_sampler_deadline=$(( $(date +%s) + $(awk -v d="$DURATION_SECONDS" 'BEGIN { printf "%d", d + 10 }') + 20 )) # 표본 시간 + 여유 20초
+# 표본 psql을 끝내고 끝났는지 확인한다: 컨테이너 안의 세션(클라이언트를 죽여도 남는다)을 끝내고, 클라이언트가 끝나기를 기다린다(최대 10초).
+stop_db_sampler() {
+  local _ left
+  for _ in $(seq 1 100); do
+    psql_lab "select pg_terminate_backend(pid) from pg_stat_activity where application_name = '$DB_SAMPLER_APP'" > /dev/null || true
+    kill "$db_pid" 2> /dev/null || true
+    left=$(psql_lab "select count(*) from pg_stat_activity where application_name = '$DB_SAMPLER_APP'") || left=모름
+    ! kill -0 "$db_pid" 2> /dev/null && [[ $left == 0 ]] && { wait "$db_pid" 2> /dev/null || true; return 0; }
+    sleep 0.1
+  done
+  return 1
+}
+"${COMPOSE[@]}" exec -T -e PGAPPNAME="$DB_SAMPLER_APP" postgres psql -U lab -d lab -v ON_ERROR_STOP=1 -qAt -F, > "$OUT/db-activity.body" 2> "$OUT/db-activity.err" <<SQL &
 select (extract(epoch from clock_timestamp()) * 1000)::bigint,
        count(*) filter (where state = 'active'),
        count(*) filter (where state = 'idle'),
@@ -274,13 +320,22 @@ for _ in $(seq 1 50); do
   kill -0 "$db_pid" 2> /dev/null || break
   sleep 0.1
 done
-[[ -s $OUT/db-activity.body ]] || { kill "$db_pid" 2> /dev/null; die "DB 표본의 첫 줄이 5초 안에 나오지 않았다 — $OUT/db-activity.err"; }
+if [[ ! -s $OUT/db-activity.body ]]; then
+  stop_db_sampler || die "DB 표본의 첫 줄이 5초 안에 나오지 않았고, 표본 psql을 끝내지 못했다 — 컨테이너 안의 '$DB_SAMPLER_APP' 세션을 확인한다"
+  die "DB 표본의 첫 줄이 5초 안에 나오지 않았다(표본 psql은 끝냈다) — $OUT/db-activity.err"
+fi
 log "부하: 빠른 조회 ${RATE}/s × ${DURATION_SECONDS}s, 느린 조회 ${SLOW_COUNT}건 @${SLOW_AT_SECONDS}s"
 set +e
 "$K6_BIN" run "${k6_common[@]}" -e RUN_ID="$NAME" -e RATE="$RATE" -e DURATION_SECONDS="$DURATION_SECONDS" \
   -e SLOW_COUNT="$SLOW_COUNT" -e SLOW_AT_SECONDS="$SLOW_AT_SECONDS" \
   --log-output=file="$OUT/k6-log.txt" --log-format=raw --summary-export="$OUT/k6-summary.json" load/pool.js > "$OUT/k6-stdout.txt" 2>&1
 k6_rc=$?
+# 표본 psql은 정한 수를 뜨고 스스로 끝난다. 정한 때(표본 시간 + 20초)를 넘기면 끝내고 실패한다.
+while kill -0 "$db_pid" 2> /dev/null && (($(date +%s) < db_sampler_deadline)); do sleep 0.2; done
+if kill -0 "$db_pid" 2> /dev/null; then
+  stop_db_sampler || die "DB 표본 psql이 정한 때 안에 끝나지 않았고 끝내지도 못했다 — 컨테이너 안의 '$DB_SAMPLER_APP' 세션을 확인한다"
+  die "DB 표본 psql이 정한 때 안에 끝나지 않아 끝냈다 — $OUT/db-activity.err"
+fi
 wait "$db_pid"
 db_rc=$?
 set -e
