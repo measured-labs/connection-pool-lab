@@ -64,7 +64,7 @@ class VerdictTest {
         val r = baseline().run(expect = """{"pool.activeMax":{"min":2,"max":2},"slow.waitMs.sum":{"max":1000}}""", expectName = "my-expect.json")
         r.assertPass()
         assertEquals("my-expect.json", r.report["expect"].asString())
-        assertTrue(r.stdout.lines().any { it.startsWith("판정: 일치") })
+        assertTrue("판정: 일치 (기대 파일 my-expect.json)" in r.stdout.lines(), r.stdout)
     }
 
     @Test fun `min 경계 - 값 = min은 통과`() = baseline().run(expect = """{"pool.activeMax":{"min":2}}""").assertPass()
@@ -82,18 +82,17 @@ class VerdictTest {
     @Test
     fun `반올림하지 않은 값으로 견준다 - 0_99159는 min 0_992 밖`() {
         // fast.saturated.waitShare = 200.55/202.25 = 0.991594…(출력은 0.992).
-        val r = baseline().run(expect = """{"fast.saturated.waitShare":{"min":0.992}}""")
-        r.assertExit(2)
-        assertEquals("fail", r.report["verdict"].asString())
-        assertEquals(1, r.differences().size)
-        assertTrue(r.differences()[0].startsWith("fast.saturated.waitShare: "), r.differences()[0])
+        // 값은 반올림해 0.992로 적고, 경계는 적힌 그대로 0.992(5절 수의 표기).
+        baseline().run(expect = """{"fast.saturated.waitShare":{"min":0.992}}""")
+            .assertFail("fast.saturated.waitShare: 0.992 — 기대 [0.992, null] 밖")
     }
 
     @Test
     fun `반올림하지 않은 값으로 견준다 - 0_99159는 max 0_9916 안, 0_9915 밖`() {
         baseline().run(expect = """{"fast.saturated.waitShare":{"max":0.9916}}""").assertPass()
-        val r = baseline().run(expect = """{"fast.saturated.waitShare":{"max":0.9915}}""")
-        r.assertExit(2)
+        // 5절의 예 그대로: 경계 0.9915는 반올림하지 않는다.
+        baseline().run(expect = """{"fast.saturated.waitShare":{"max":0.9915}}""")
+            .assertFail("fast.saturated.waitShare: 0.992 — 기대 [null, 0.9915] 밖")
     }
 
     @Test
@@ -113,7 +112,7 @@ class VerdictTest {
             .run(expect = """{"slow.waitMs.max":{"max":1},"pool.activeMax":{"min":0},"fast.waitMs.max":{"max":1}}""")
         r.assertFail(
             "match.answersWithoutRecord: 1 — 늘 0이어야 한다",
-            "slow.waitMs.max: 290.6 — 기대 [null, 1] 밖",
+            "slow.waitMs.max: 290.2 — 기대 [null, 1] 밖",
             "fast.waitMs.max: 200.55 — 기대 [null, 1] 밖",
         )
     }
@@ -169,5 +168,61 @@ class VerdictTest {
     @Test
     fun `입력 오류와 다름이 함께면 입력 오류 종료 1 - 입력 파일의 오류`() {
         baseline().plusAnswer(answer("x1", "fast", T_MS + 500, "1.0")).setAnswer("f3", "status", "1000").run().assertInputError()
+    }
+
+    // ---------- 새 규칙(문서 a56de03) ----------
+
+    @Test
+    fun `늘 0인 지표 셋은 answersWithoutRecord, recordsWithoutAnswer, endpointMismatch의 차례`() {
+        // 세 칸을 바꾼다: 기록 없는 정답 x1, 정답 없는 기록 f4, 끝점이 다른 f1.
+        val r = baseline().plusAnswer(answer("x1", "fast", T_MS + 500, "1.0")).withoutAnswer("f4")
+            .setAnswer("f1", "endpoint", q("slow")).run()
+        r.assertFail(
+            "match.answersWithoutRecord: 1 — 늘 0이어야 한다",
+            "match.recordsWithoutAnswer: 1 — 늘 0이어야 한다",
+            "match.endpointMismatch: 1 — 늘 0이어야 한다",
+        )
+    }
+
+    @Test
+    fun `경계는 적힌 수에서 끝의 0과 소수점만 지운다 - 2_0010은 2_001`() =
+        baseline().run(expect = """{"pool.activeMax":{"min":2.0010}}""").assertFail("pool.activeMax: 2 — 기대 [2.001, null] 밖")
+
+    @Test
+    fun `경계는 적힌 수에서 끝의 0과 소수점만 지운다 - 1_0은 1, 1_50은 1_5`() =
+        baseline().run(expect = """{"pool.activeMax":{"min":1.0,"max":1.50}}""").assertFail("pool.activeMax: 2 — 기대 [1, 1.5] 밖")
+
+    @Test
+    fun `경계는 반올림하지 않는다 - 소수 넷째 자리 이하도 그대로`() =
+        baseline().run(expect = """{"pool.activeMax":{"max":1.99999}}""").assertFail("pool.activeMax: 2 — 기대 [null, 1.99999] 밖")
+
+    @Test
+    fun `경계 0_0과 0은 값 0을 통과시킨다`() =
+        baseline().run(expect = """{"pool.idleMin":{"min":0.0,"max":0}}""").assertPass()
+
+    @Test
+    fun `값 없음의 경계도 같은 표기 - 0_50은 0_5`() =
+        baseline().setAnswer("f2", "elapsedMs", "0").run(expect = """{"fast.saturated.waitShare":{"min":0.50}}""")
+            .assertFail("fast.saturated.waitShare: 값 없음 — 기대 [0.5, null]")
+
+    @Test
+    fun `다름이 있으면 판정 줄 뒤에 다름 줄이 차례대로 온다`() {
+        val r = baseline().plusAnswer(answer("x1", "fast", T_MS + 500, "1.0"))
+            .run(expect = """{"slow.waitMs.max":{"max":1},"fast.waitMs.max":{"max":1}}""")
+        r.assertExit(2)
+        val lines = r.stdout.lines().filter { it.isNotEmpty() }
+        assertEquals(
+            listOf(
+                "판정: 기대와 다름",
+                "  - match.answersWithoutRecord: 1 — 늘 0이어야 한다",
+                "  - slow.waitMs.max: 290.2 — 기대 [null, 1] 밖",
+                "  - fast.waitMs.max: 200.55 — 기대 [null, 1] 밖",
+            ),
+            lines.takeLast(4),
+        )
+        val verdictAt = lines.indexOf("판정: 기대와 다름")
+        val matchAt = lines.indexOfFirst { it.startsWith("slowWaitMatch\t") }
+        assertTrue(matchAt in 0 until verdictAt, "짝 줄은 판정 줄 앞")
+        assertTrue(lines.take(matchAt).all { it.contains("\t") && !it.startsWith("slowWaitMatch") }, "짝 줄 앞은 지표 줄")
     }
 }

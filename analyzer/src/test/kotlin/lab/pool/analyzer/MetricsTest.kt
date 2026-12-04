@@ -28,7 +28,7 @@ class MetricsTest {
 
     @Test
     fun `결과별 수는 넷 모두 내고 query-error는 쿼리 시간에 든다`() {
-        val r = ok(baseline().setTiming("f3", "result", q("query-error")))
+        val r = ok(baseline().setResult("f3", "query-error"))
         r.assertMetrics(
             "server.fast.count" to "4", "server.fast.result.ok" to "3", "server.fast.result.query-error" to "1",
             "server.fast.result.acquire-timeout" to "0", "server.fast.result.acquire-error" to "0",
@@ -40,8 +40,7 @@ class MetricsTest {
     fun `acquire-timeout은 연결 대기에 들고 쿼리 시간에는 들지 않는다`() {
         // f4: query 칸 없음 → fast.queryMs = [0.9, 0.45, 0.8] → 정렬 [0.45, 0.8, 0.9], p50 x[1]=0.8, 합 2.15.
         // fast.waitMs는 그대로(넷, 합 205.9).
-        val r = ok(baseline().setTiming("f4", "result", q("acquire-timeout"))
-            .setTiming("f4", "queryStartUs", "null").setTiming("f4", "queryEndUs", "null"))
+        val r = ok(baseline().setResult("f4", "acquire-timeout"))
         r.assertMetrics(
             "server.fast.result.acquire-timeout" to "1", "server.fast.result.ok" to "3",
             "fast.queryMs.p50" to "0.8", "fast.queryMs.sum" to "2.15", "fast.queryMs.max" to "0.9",
@@ -51,15 +50,14 @@ class MetricsTest {
 
     @Test
     fun `acquire-error는 자기 칸에 센다`() {
-        val r = ok(baseline().setTiming("s2", "result", q("acquire-error"))
-            .setTiming("s2", "queryStartUs", "null").setTiming("s2", "queryEndUs", "null"))
+        val r = ok(baseline().setResult("s2", "acquire-error"))
         r.assertMetrics("server.slow.result.acquire-error" to "1", "server.slow.result.ok" to "2", "server.slow.count" to "3")
     }
 
     @Test
     fun `elapsedMs는 오류 응답의 줄도 든다`() {
-        // f3(2.0)를 503으로: 빼면 [2.25, 7.5, 202.25]의 p50 = 7.5, 넣으면 [2.0, 2.25, 7.5, 202.25]의 p50 = 2.25.
-        ok(baseline().setAnswer("f3", "status", "503")).assertMetric("fast.elapsedMs.p50", "2.25")
+        // f3(2.0)를 503으로: 빼면 [3, 7.5, 202.25]의 p50 = 7.5, 넣으면 [2.0, 3, 7.5, 202.25]의 p50 = 3.
+        ok(baseline().setAnswer("f3", "status", "503")).assertMetric("fast.elapsedMs.p50", "3")
     }
 
     // ---------- 분위수 (가까운 순위) ----------
@@ -106,6 +104,7 @@ class MetricsTest {
         val nulls = listOf("slow.elapsedMs.", "slow.waitMs.", "slow.queryMs.").flatMap { p ->
             listOf("p50", "p95", "p99", "max").map { p + it }
         } + listOf("slow.waitMs.sum", "slow.queryMs.sum", "slow.waitMatchMaxGapMs",
+            "slow.waitMatchMaxDurationDiffMs", "slow.sentSpreadMs", "slow.acquireStartSpreadMs",
             "fast.saturated.waitMs.p50", "fast.saturated.waitMs.max", "fast.saturated.waitShare")
         r.assertMetrics(*nulls.map { it to "null" }.toTypedArray())
         r.assertMetrics(
@@ -141,15 +140,39 @@ class MetricsTest {
     }
 
     @Test
-    fun `awaitingSeconds는 표본이 하나면 0`() {
-        // 정답 하나(보낸 때 T, 걸린 시간 0) — 표본 하나(T)가 부하를 덮는다.
+    fun `표본이 하나면 awaitingSeconds는 0, 두 sampleGapMaxMs는 null`() {
+        // 정답 하나(보낸 때 T, 걸린 시간 0) — 풀 표본 하나(T)와 DB 표본 하나(T)가 부하를 덮는다.
         val f = fastOnly(listOf("0")).let {
             it.copy(
                 answers = listOf(answer("f0", "fast", T_MS, "0")),
                 samples = listOf(sample(T_MS, 1, 0, 4, 1)),
+                dbLines = listOf(DB_HEADER, "$T_MS,1,0,0,1"),
             )
         }
-        ok(f).assertMetrics("pool.awaitingSeconds" to "0", "pool.sampleCount" to "1", "pool.awaitingMax" to "4")
+        ok(f).assertMetrics(
+            "pool.awaitingSeconds" to "0", "pool.sampleCount" to "1", "pool.awaitingMax" to "4",
+            "pool.sampleGapMaxMs" to "null", "db.sampleGapMaxMs" to "null",
+        )
+    }
+
+    @Test
+    fun `표본이 둘이면 sampleGapMaxMs는 그 차 - 짝`() {
+        val f = fastOnly(listOf("0")).let {
+            it.copy(
+                answers = listOf(answer("f0", "fast", T_MS, "0")),
+                samples = listOf(sample(T_MS, 1, 0, 4, 1), sample(T_MS + 7, 1, 0, 0, 1)),
+                dbLines = listOf(DB_HEADER, "$T_MS,1,0,0,1", "${T_MS + 9},1,0,0,1"),
+            )
+        }
+        ok(f).assertMetrics("pool.sampleGapMaxMs" to "7", "db.sampleGapMaxMs" to "9", "pool.awaitingSeconds" to "0.007")
+    }
+
+    @Test
+    fun `sampleGapMaxMs는 가장 큰 이웃 차다 - 앞의 차가 클 때`() {
+        // 풀 표본 1을 T+20으로: 이웃 차 20, 330, 150, 300 → 330. DB 표본 가운데 줄을 T+600으로: 600, 200 → 600.
+        val f = baseline().setSample(1, "atMs", "${T_MS + 20}")
+            .copy(dbLines = listOf(DB_HEADER, "$T_MS,0,2,0,2", "${T_MS + 600},2,0,0,2", "${T_MS + 800},1,1,0,3"))
+        ok(f).assertMetrics("pool.sampleGapMaxMs" to "330", "db.sampleGapMaxMs" to "600")
     }
 
     @Test
@@ -166,7 +189,7 @@ class MetricsTest {
 
     @Test
     fun `DB 표본의 최댓값은 active와 total에서 따로`() {
-        val f = baseline().copy(dbLines = listOf(DB_HEADER, "$T_MS,5,0,9,6", "${T_MS + 1},1,0,0,8"))
+        val f = baseline().copy(dbLines = listOf(DB_HEADER, "$T_MS,5,0,9,6", "${T_MS + 1},1,0,0,8", "${T_MS + 800},0,0,0,0"))
         ok(f).assertMetrics("db.activeMax" to "5", "db.totalMax" to "8")
     }
 
@@ -180,7 +203,7 @@ class MetricsTest {
     @Test
     fun `문턱 100ms - 바로 아래 99_999는 세지 않고 짝도 없다`() {
         val r = ok(threshold(99_999))
-        r.assertMetrics("slow.waitedOver100msCount" to "0", "slow.waitMatchMaxGapMs" to "null")
+        r.assertMetrics("slow.waitedOver100msCount" to "0", "slow.waitMatchMaxGapMs" to "null", "slow.waitMatchMaxDurationDiffMs" to "null")
         assertEquals(0, r.report["slowWaitMatches"].size())
     }
 
@@ -188,7 +211,7 @@ class MetricsTest {
     fun `문턱 100ms - 같음 100_000은 세고 짝을 맞춘다`() {
         // W = [b], R = [a(300_000), b(300_000)] → (b, a), gap |100_000 − 300_000| = 200.
         val r = ok(threshold(100_000))
-        r.assertMetrics("slow.waitedOver100msCount" to "1", "slow.waitMatchMaxGapMs" to "200")
+        r.assertMetrics("slow.waitedOver100msCount" to "1", "slow.waitMatchMaxGapMs" to "200", "slow.waitMatchMaxDurationDiffMs" to "200")
         assertEquals("b", r.report["slowWaitMatches"][0]["requestId"].asString())
     }
 
@@ -220,23 +243,33 @@ class MetricsTest {
             SlowRow("a", 0, 0, 300_000),
             SlowRow("b", 0, 301_000, 600_000),
         ))
-        r.assertMetrics("slow.waitedOver100msCount" to "2", "slow.waitMatchMaxGapMs" to "2.5")
+        // durationDiff: (b, a) |301 − 300| = 1, (c, b) |602.5 − 299| = 303.5 → 최댓값 303.5(gap의 최댓값과 다른 짝).
+        r.assertMetrics("slow.waitedOver100msCount" to "2", "slow.waitMatchMaxGapMs" to "2.5", "slow.waitMatchMaxDurationDiffMs" to "303.5")
         val ms = r.report["slowWaitMatches"]
         assertEquals(2, ms.size())
+        assertNum("1", ms[0]["durationDiffMs"]); assertNum("303.5", ms[1]["durationDiffMs"])
         assertEquals(listOf("b", "c"), ms.items().map { it["requestId"].asString() })
         assertEquals(listOf("a", "b"), ms.items().map { it["releasedByRequestId"].asString() })
         assertNum("301", ms[0]["waitMs"]); assertNum("602.5", ms[1]["waitMs"])
         assertNum("300", ms[0]["releasedByQueryMs"]); assertNum("299", ms[1]["releasedByQueryMs"])
         assertNum("1", ms[0]["gapMs"]); assertNum("2.5", ms[1]["gapMs"])
-        assertEquals(2, r.stdout.lines().count { it.startsWith("slowWaitMatch\t") })
+        assertEquals(
+            listOf(
+                "slowWaitMatch\tb\twait=301ms\treleasedBy=a\tquery=300ms\tgap=1ms\tdurationDiff=1ms",
+                "slowWaitMatch\tc\twait=602.5ms\treleasedBy=b\tquery=299ms\tgap=2.5ms\tdurationDiff=303.5ms",
+            ),
+            r.stdout.lines().filter { it.startsWith("slowWaitMatch\t") },
+        )
     }
 
     @Test
     fun `gapMs는 절댓값이다 - 연결을 받은 때가 돌려준 때보다 이르다`() {
         // s3의 acquireEndUs를 299_000으로(여전히 289ms 대기): gap |299_000 − 300_000| = 1.
+        // durationDiff = |(299_000 − 10_400) − 290_000| = |288.6 − 290| = 1.4 — 시간의 차도 절댓값.
         val r = ok(baseline().setTimingUs("s3", "acquireEndUs", 299_000))
-        r.assertMetric("slow.waitMatchMaxGapMs", "1")
+        r.assertMetrics("slow.waitMatchMaxGapMs" to "1", "slow.waitMatchMaxDurationDiffMs" to "1.4")
         assertNum("1", r.report["slowWaitMatches"][0]["gapMs"])
+        assertNum("1.4", r.report["slowWaitMatches"][0]["durationDiffMs"])
     }
 
     @Test
@@ -253,12 +286,14 @@ class MetricsTest {
         assertEquals(listOf("w-a", "w-b"), ms.items().map { it["requestId"].asString() })
         assertEquals(listOf("r-a", "r-b"), ms.items().map { it["releasedByRequestId"].asString() })
         assertNum("1000", ms[0]["releasedByQueryMs"]); assertNum("500", ms[1]["releasedByQueryMs"])
+        // durationDiff: |1000 − 1000| = 0, |1000 − 500| = 500.
+        assertNum("0", ms[0]["durationDiffMs"]); assertNum("500", ms[1]["durationDiffMs"])
     }
 
     @Test
     fun `R은 ok인 느린 조회만 든다`() {
         // s1을 query-error로: R = [s2(400_000), s3(600_000)] → (s3, s2), gap |300_600 − 400_000| = 99.4.
-        val r = ok(baseline().setTiming("s1", "result", q("query-error")))
+        val r = ok(baseline().setResult("s1", "query-error"))
         r.assertMetric("slow.waitMatchMaxGapMs", "99.4")
         assertEquals("s2", r.report["slowWaitMatches"][0]["releasedByRequestId"].asString())
     }
@@ -286,8 +321,7 @@ class MetricsTest {
     fun `구간은 ok가 아닌 느린 조회의 시각도 쓴다`() {
         // s1을 acquire-timeout으로 바꾸되 acquireStartUs를 4_000으로 당긴다 → S = 4_000, f1(5_000)이 구간 안.
         // held(5_000) = 0 → partial.
-        val f = baseline().setTiming("s1", "result", q("acquire-timeout"))
-            .setTiming("s1", "queryStartUs", "null").setTiming("s1", "queryEndUs", "null")
+        val f = baseline().setResult("s1", "acquire-timeout")
             .setTimingUs("s1", "startUs", 4_000).setTimingUs("s1", "acquireStartUs", 4_000)
         ok(f).assertMetric("fast.outside.count", "1")
     }
@@ -305,7 +339,7 @@ class MetricsTest {
 
     @Test
     fun `held는 ok인 느린 조회만 센다`() =
-        ok(baseline().setTiming("s2", "result", q("query-error"))).classes(0, 2, 2)
+        ok(baseline().setResult("s2", "query-error")).classes(0, 2, 2)
 
     @Test
     fun `saturated 칸의 연결 대기와 waitShare - 둘일 때`() {
@@ -378,6 +412,48 @@ class MetricsTest {
     fun `ms 값은 μs 차를 1000으로 나눈 것이다 - 1μs는 0_001`() {
         // f4의 acquireEndUs를 700_001로: wait 0.001 → fast.waitMs 정렬 [0.001, 0.2, 5.1, 200.55], outside p50 = 0.001.
         ok(baseline().setTimingUs("f4", "acquireEndUs", 700_001)).assertMetric("fast.outside.waitMs.p50", "0.001")
+    }
+
+    // ---------- 4-4 새 지표: 퍼짐 ----------
+
+    @Test
+    fun `sentSpreadMs는 느린 조회 정답의 sentAtMs 최대 − 최소이고 빠른 조회는 넣지 않는다`() {
+        // 기준: 느린 T+9, T+10, T+12 → 3(빠른 조회를 넣으면 699 − 4 = 695). s2를 T+30으로 → 21.
+        ok(baseline()).assertMetric("slow.sentSpreadMs", "3")
+        ok(baseline().setAnswer("s2", "sentAtMs", "${T_MS + 30}")).assertMetric("slow.sentSpreadMs", "21")
+    }
+
+    @Test
+    fun `sentSpreadMs는 오류·무응답 정답도 든다`() {
+        // s3(T+12)를 status 0으로 해도 그대로 3 — 빼면 10 − 9 = 1.
+        ok(baseline().setAnswer("s3", "status", "0")).assertMetric("slow.sentSpreadMs", "3")
+    }
+
+    @Test
+    fun `acquireStartSpreadMs는 느린 조회의 acquireStartUs로 재고 ok가 아닌 기록도 든다`() {
+        // 기준 0.4(startUs는 모두 같다 — startUs로 재면 0). s3을 acquire-timeout으로 해도 0.4 — 빼면 0.2.
+        ok(baseline()).assertMetric("slow.acquireStartSpreadMs", "0.4")
+        ok(baseline().setResult("s3", "acquire-timeout")).assertMetric("slow.acquireStartSpreadMs", "0.4")
+    }
+
+    @Test
+    fun `느린 조회가 하나면 두 퍼짐은 0(null이 아니다)`() {
+        ok(slowOnly(SlowRow("a", 0, 0, 300_000))).assertMetrics("slow.sentSpreadMs" to "0", "slow.acquireStartSpreadMs" to "0")
+    }
+
+    @Test
+    fun `느린 조회의 정답만 있고 시각 기록이 없으면 sentSpreadMs는 내고 acquireStartSpreadMs는 null`() {
+        val f = baseline().let { b -> b.copy(timings = b.timings.filter { !it["requestId"]!!.startsWith("\"s") }) }
+        val r = f.run()
+        r.assertExit(2) // 느린 조회 정답 셋이 기록 없음
+        r.assertMetrics("slow.sentSpreadMs" to "3", "slow.acquireStartSpreadMs" to "null", "match.answersWithoutRecord" to "3")
+    }
+
+    @Test
+    fun `durationDiffMs는 gapMs와 다르다 - 받은 때가 맞아도 달라고 한 때가 다르면 벌어진다`() {
+        // s3의 acquireStartUs를 11_000으로: wait 289.6, gap은 그대로 0.6, durationDiff |289.6 − 290| = 0.4.
+        val r = ok(baseline().setTimingUs("s3", "acquireStartUs", 11_000))
+        r.assertMetrics("slow.waitMatchMaxGapMs" to "0.6", "slow.waitMatchMaxDurationDiffMs" to "0.4", "slow.acquireStartSpreadMs" to "1")
     }
 
     private fun assertNum(expected: String, node: tools.jackson.databind.JsonNode?) {
